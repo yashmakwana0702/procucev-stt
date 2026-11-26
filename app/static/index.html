@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Procucev STT</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header>
+    <h1>Procucev STT</h1>
+    <p class="subtitle">Real-time Hindi + English speech-to-text, with history &amp; search.</p>
+  </header>
+
+  <main>
+    <section id="new-transcription" class="card">
+      <h2>New (manual) entry</h2>
+      <form id="new-form">
+        <input id="new-title" type="text" placeholder="Title" required />
+        <textarea id="new-text" placeholder="Text" required></textarea>
+        <button type="submit">Save</button>
+      </form>
+    </section>
+
+    <section id="history" class="card">
+      <div class="history-toolbar">
+        <h2>History</h2>
+        <input id="search" type="search" placeholder="Search title or text..." />
+      </div>
+      <table id="history-table">
+        <thead>
+          <tr>
+            <th>Title</th>
+            <th>Text</th>
+            <th>Engine</th>
+            <th>Created</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="history-body"></tbody>
+      </table>
+      <div class="pagination">
+        <button id="prev-page">&larr; Prev</button>
+        <span id="page-info"></span>
+        <button id="next-page">Next &rarr;</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
