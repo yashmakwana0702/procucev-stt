@@ -6,10 +6,26 @@ Server->client: `{"type":"status","state":"loading"|"ready","device"}`,
 `{"type":"partial","text","revision"}`, `{"type":"final","text","revision","transcription_id"}`,
 `{"type":"error","message"}`.
 
+P3.1 architecture note (receive/decode decoupling): the receive loop (`run`) ONLY decodes
+PCM16 bytes and appends to a pending-audio buffer -- it never awaits engine work. A single
+background "decode task" per session, started once the session is ready, does the actual
+`feed()` calls on its own tick: sleep, check for new audio, run one step, send a partial.
+
+This matters because engine calls can be slow (Whisper's llama-swap round trip observed
+2-15s; see README). If the RECEIVE loop awaited `feed()` directly (P3's design), it would
+stall reading new frames for the whole call -- frames would queue up, and once the slow call
+finally returned, *every* queued-but-unprocessed frame would immediately look "due" for
+another decode, firing one call per backlogged frame instead of one per tick. Decoupling
+receive from decode fixes both problems at once: receive never blocks (so the rate guard's
+audio-seconds-received tracks real time accurately again, for both engines), and the decode
+task is a single sequential loop, so there is still at most one request in flight per
+session by construction -- no explicit in-flight flag needed anywhere.
+
 Frames that arrive before the engine/session is ready are buffered and fed once ready, so
 the first second of audio is never lost.
 """
 
+import asyncio
 import json
 import logging
 import time
@@ -31,10 +47,16 @@ router = APIRouter()
 # Rate guard (P2.1 carry-over): catches a capture pipeline whose reported sample rate
 # doesn't match what it's actually sending (the P2.1 bug: audio arriving at 3x the claimed
 # rate). Checked only once >= this much wall-clock time has passed, since a short burst at
-# session start is noisy.
+# session start is noisy. Counts audio seconds at RECEIVE time (never at decode time), so
+# it's accurate for both engines regardless of how slow a given engine's decode call is.
 RATE_GUARD_MIN_WALL_S = 3.0
 RATE_GUARD_RATIO_LOW = 0.8
 RATE_GUARD_RATIO_HIGH = 1.2
+
+# How often the decode task wakes up to check for new audio. SraVaani's own session already
+# gates real decode work on its ~0.56s model chunk size, so a short tick just lets it see
+# new audio promptly; Whisper has no such internal gate, so its tick IS the window interval.
+SRAVAANI_TICK_S = 0.1
 
 
 def _pcm16_bytes_to_f32(raw: bytes) -> np.ndarray:
@@ -60,8 +82,13 @@ class TranscribeConnection:
         self._ready = False
         self._ready_sent = False
         self._debug_chunks: list[np.ndarray] = []
-        self._audio_seconds_fed = 0.0
+        self._audio_seconds_received = 0.0
         self._terminated = False
+
+        self._pending_audio: list[np.ndarray] = []
+        self._decode_task: asyncio.Task | None = None
+        self._stop_event = asyncio.Event()
+        self._tick_s = SRAVAANI_TICK_S
 
     async def run(self) -> None:
         await self._ws.accept()
@@ -81,6 +108,9 @@ class TranscribeConnection:
         except WebSocketDisconnect:
             return
         finally:
+            self._stop_event.set()
+            if self._decode_task is not None and not self._decode_task.done():
+                self._decode_task.cancel()
             self._release_gpu_lease()
 
     async def _handle_text(self, raw: str) -> bool:
@@ -129,49 +159,74 @@ class TranscribeConnection:
             if engine_name == "sravaani"
             else engine.open_session()
         )
-        self._ready = True  # accept/feed frames now regardless of the client-visible status
+        self._ready = True  # accept/buffer frames now regardless of the client-visible status
 
         if engine_name == "whisper":
+            self._tick_s = self._app_state.settings.window_interval_ms / 1000.0
             # "ready" is held back until the first llama-swap call actually succeeds (cold
-            # start observed ~15s live) -- see _feed()'s has_decoded check.
+            # start observed ~15s live) -- see _run_step's has_decoded check.
             self._ready_sent = False
         else:
+            self._tick_s = SRAVAANI_TICK_S
             await self._ws.send_json({"type": "status", "state": "ready", "device": device})
             self._ready_sent = True
 
         for frame in self._buffered_frames:
-            await self._feed(frame)
-            if self._terminated:
-                break
+            self._append_received_frame(frame)
         self._buffered_frames.clear()
 
+        self._decode_task = asyncio.create_task(self._decode_loop())
+
     async def _handle_frame(self, raw: bytes) -> None:
-        if not self._ready or self._session is None:
+        if not self._ready:
             self._buffered_frames.append(raw)
             return
-        await self._feed(raw)
+        self._append_received_frame(raw)
+        await self._check_rate_guard()
 
-    async def _feed(self, raw: bytes) -> None:
+    def _append_received_frame(self, raw: bytes) -> None:
+        """Decode PCM and buffer it. Never awaits engine work -- see module docstring."""
         pcm = _pcm16_bytes_to_f32(raw)
         if self._app_state.settings.debug_save_audio:
             self._debug_chunks.append(pcm)
-        self._audio_seconds_fed += pcm.shape[0] / 16000.0
+        self._audio_seconds_received += pcm.shape[0] / 16000.0
+        self._pending_audio.append(pcm)
 
+    def _take_pending_audio(self) -> np.ndarray:
+        if not self._pending_audio:
+            return np.zeros(0, dtype=np.float32)
+        chunks, self._pending_audio = self._pending_audio, []
+        return np.concatenate(chunks)
+
+    async def _decode_loop(self) -> None:
+        """One decode step per tick, never more than one in flight (sequential by construction)."""
+        while True:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._tick_s)
+            except asyncio.TimeoutError:
+                pass
+            if self._stop_event.is_set():
+                return
+            audio = self._take_pending_audio()
+            if audio.size == 0:
+                continue
+            await self._run_step(audio)
+            if self._terminated:
+                return
+
+    async def _run_step(self, audio: np.ndarray) -> None:
         try:
             if self._engine_name == "sravaani":
-                text = await run_on_worker(self._session.feed, pcm)
+                text = await run_on_worker(self._session.feed, audio)
             else:
-                text = await self._session.feed(pcm)
+                text = await self._session.feed(audio)
         except LlamaSwapError as exc:
-            await self._fail_session(f"llama-swap request failed: {exc}")
+            await self._fail_session(f"llama-swap request failed: {exc}", from_decode_loop=True)
             return
 
         if not self._ready_sent and getattr(self._session, "has_decoded", False):
             self._ready_sent = True
             await self._ws.send_json({"type": "status", "state": "ready", "device": None})
-
-        if await self._check_rate_guard():
-            return
 
         if text is not None:
             self._revision += 1
@@ -180,36 +235,29 @@ class TranscribeConnection:
     async def _check_rate_guard(self) -> bool:
         """Catch a capture pipeline whose real audio rate doesn't match what it claims.
 
-        SraVaani-only: its feed() is fast and local, so audio_seconds_fed tracks wall-clock
-        closely and a real capture-rate mismatch shows up cleanly. Whisper's feed() can
-        block for seconds on a llama-swap round trip (observed up to ~15s cold, several
-        seconds warm); during that await no new frames are read, so wall-clock keeps
-        advancing while audio_seconds_fed stalls -- a GOOD whisper capture produces the
-        exact same low ratio a BAD sravaani capture would, with no way to tell them apart
-        from this signal alone. Confirmed live: a real mic session correctly decoded by
-        whisper (llama-swap logs showed 200s with real text) still tripped this guard.
+        Audio seconds are counted at receive time (see _append_received_frame), so this is
+        accurate regardless of how slow the engine's own decode calls are -- it no longer
+        matters whether the engine is sravaani or whisper.
 
         Returns True if the guard tripped (session has been terminated).
         """
-        if self._engine_name != "sravaani":
-            return False
         if self._started_at is None:
             return False
         wall_elapsed = self._clock() - self._started_at
         if wall_elapsed < RATE_GUARD_MIN_WALL_S:
             return False
-        ratio = self._audio_seconds_fed / wall_elapsed
+        ratio = self._audio_seconds_received / wall_elapsed
         if RATE_GUARD_RATIO_LOW <= ratio <= RATE_GUARD_RATIO_HIGH:
             return False
         await self._fail_session("browser audio sample-rate mismatch")
         return True
 
-    async def _fail_session(self, message: str) -> None:
-        """Send an error, save whatever's already committed (no retry call), and stop.
+    async def _fail_session(self, message: str, *, from_decode_loop: bool = False) -> None:
+        """Send an error, save whatever's already committed, and stop the session.
 
         Reads the session's already-committed text directly rather than calling
-        finalize() again -- finalize() is what just failed (it's what raised
-        LlamaSwapError), and retrying the same failing call would just fail again.
+        finalize() again -- if this was reached via a llama-swap failure, finalize() is
+        what just failed, and retrying the same failing call would just fail again.
         """
         await self._send_error(message)
         text = getattr(self._session, "committed_text", "") if self._session is not None else ""
@@ -217,13 +265,41 @@ class TranscribeConnection:
             await self._save_and_send_final(text)
         self._terminated = True
         self._release_gpu_lease()
+        if not from_decode_loop:
+            # Called from the receive loop: stop the decode task ourselves. (Called FROM the
+            # decode loop, it's already about to return on its own -- awaiting it here would
+            # deadlock on our own task.)
+            self._stop_event.set()
+            if self._decode_task is not None:
+                try:
+                    await self._decode_task
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+        try:
+            await self._ws.close()
+        except Exception:  # noqa: BLE001 - may already be closing/closed
+            pass
 
     async def _handle_stop(self) -> None:
         if self._session is None:
             await self._send_error("stop received before start")
             return
 
+        # Signal the decode task and await whatever step is currently in flight -- target
+        # stop->final is ~one more decode, not a backlog of queued ticks.
+        self._stop_event.set()
+        if self._decode_task is not None:
+            await self._decode_task
+        if self._terminated:
+            return  # the decode loop's last step already failed + closed everything
+
+        remaining = self._take_pending_audio()
         try:
+            if remaining.size > 0:
+                if self._engine_name == "sravaani":
+                    await run_on_worker(self._session.feed, remaining)
+                else:
+                    await self._session.feed(remaining)
             text = (
                 await run_on_worker(self._session.finalize)
                 if self._engine_name == "sravaani"

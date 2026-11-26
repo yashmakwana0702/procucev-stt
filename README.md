@@ -19,12 +19,19 @@ dashboard, built for the Procucev take-home (`A-20261124-45`). Full design doc:
   the saved capture agrees with the live WS path). A separate, milder script-mixing artifact
   remains on long rambling multi-language test speech — confirmed to be model behavior (not
   a pipeline bug) via gain-normalization (rules out SNR) and offline/live agreement.
-- **P3 (this phase): done.** WhisperEngine (windowed pseudo-streaming via llama-swap's
-  `whisper-turbo`), behind the same `STTEngine`/`STTSession` seam as SraVaani; engine
-  dropdown + history column were already in place from P2. Carry-over from P2.1: a rate
-  guard in `/ws/transcribe` that catches a capture pipeline whose real audio rate doesn't
-  match what it claims (exactly the bug class found in P2.1), plus logging the client's
-  reported `AudioContext.sampleRate`.
+- **P3: superseded by P3.1 below** (not separately "done" — its first cut had a real
+  architecture bug, found before sign-off). Added WhisperEngine (windowed pseudo-streaming
+  via llama-swap's `whisper-turbo`) behind the same `STTEngine`/`STTSession` seam as
+  SraVaani; engine dropdown + history column were already in place from P2. Also added the
+  P2.1-carry-over rate guard and client `AudioContext.sampleRate` logging.
+- **P3.1 (this phase): done.** P3's rate guard and WhisperEngine both had the same root
+  cause: the WS receive loop awaited engine `feed()` calls directly, so a slow decode (2-15s
+  observed) stalled frame reading, causing both a 89s `stop->final` backlog and a false
+  rate-guard trip. Fixed by decoupling receive from decode (receive only buffers; a
+  per-session background task does the actual decode calls on its own tick) — see
+  [P3.1: decoupling receive from decode](#p31-decoupling-receive-from-decode-one-root-cause-two-symptoms).
+  Re-verified live, both engines: `stop->final` 620ms (sravaani) / 9.9s, down from 89s
+  (whisper), both producing accurate text.
 - P4 (TTS), P5 (deploy) are not started yet.
 
 ## Dev environment
@@ -201,54 +208,56 @@ response returns rather than flipping to "ready" immediately.
 
 `kokoro`'s speech params/voice id are deferred to P4 (out of scope for what P3 actually calls).
 
-### WhisperEngine end-to-end check (internal — teammates were in a meeting, so run by the
-### agent via a WS script rather than a live mic)
+### P3.1: decoupling receive from decode (one root cause, two symptoms)
 
-Pushed the same reference clip through the real server's `/ws/transcribe` (`engine=whisper`)
-as 100 ms frames at real-time cadence. **Final text matched the reference almost exactly:**
-`आपका order confirm हो गया है और delivery कल evening तक हो जाएगी.` — and the 42 partials
-along the way visibly refine as Whisper re-decodes a longer, more complete window each time
-(expected pseudo-streaming behavior: Whisper decodes best on complete utterances, so early
-partials on short/truncated windows are rougher).
+P3's first cut had the WS handler's receive loop `await` the engine's `feed()` call
+directly, per frame. Pushing the reference clip through `/ws/transcribe` as 100 ms frames
+found two symptoms that looked unrelated but shared one cause:
 
-**But `stop->final` took 89 s for a 5 s clip.** Cause: `WINDOW_INTERVAL_MS=1000` assumes each
-window decode finishes well within 1 second; the verified live latency is 2-11 s per call.
-"Skip the tick if a request is already in flight" (as specced) correctly prevents concurrent
-request pile-up, but it can't prevent a *backlog* — frames keep queuing while one slow decode
-is in flight, and each queued tick that becomes due the instant the server catches up fires
-another multi-second call. For this 5 s clip that compounded into ~90 s of real session time
-before `stop` (sent right after the audio) finally got processed. The final result was
-correct throughout; this is a real-time/throughput characteristic, not a correctness bug.
+1. **`stop->final` took 89 s for a 5 s clip.** `WINDOW_INTERVAL_MS=1000` assumes each
+   window decode finishes within a second; real whisper-turbo latency is 2-15 s. While the
+   receive loop awaited one slow `feed()` call, it wasn't reading new frames, so they queued
+   up; the instant that call returned, *every* newly-unblocked queued frame looked "due" for
+   its own decode, firing roughly one multi-second call per backlogged frame.
+2. **The rate guard false-tripped on whisper even when decoding was correct** (llama-swap's
+   own logs showed `200`s with real text while our client got killed). Same root cause from
+   the other side: `audio_seconds_fed` was only incremented once a frame's `feed()` call
+   *returned*, so while the receive loop was stalled on a slow call, wall-clock kept
+   advancing but the counter didn't — indistinguishable from a real capture-rate bug.
 
-**Not fixed now** (flagging per the brief's spirit rather than scope-creeping): the simplest
-mitigation is raising `WINDOW_INTERVAL_MS` to something closer to the observed per-call
-latency (e.g. 3000-5000 ms) so fewer, larger windows are attempted — reduces backlog pressure
-but doesn't eliminate it for long utterances on a slow/cold llama-swap. A deeper fix would
-need either a faster warm backend or decoupling window-partial decode from the main feed loop
-(background task + a way to push a partial to the client asynchronously, as discussed and
-deliberately not built in the architecture notes above to keep `feed()` uniformly awaitable
-and simple to test).
+**Fix:** the receive loop now only decodes PCM16 bytes and appends to a buffer — it never
+awaits engine work (see `transcribe_ws.py`'s module docstring for the full design). A single
+background decode task per session, started once the session is ready, does the actual
+`feed()` calls on its own tick: sleep, check for new audio, run one step, send a partial.
+Because that task is one sequential loop, there's at most one request in flight by
+construction — `WhisperSession`'s old `_in_flight` flag and internal window timer are gone
+entirely; pacing is the WS handler's job now (see `whisper_engine.py`'s docstring). On
+`stop`, the task is signalled, the in-flight step is awaited, then whatever arrived after
+that gets fed once more before `finalize()` — targeting one more decode, not a backlog
+drain. Audio-seconds are now counted at **receive** time, never at decode time, so the rate
+guard is accurate — and meaningful — for both engines again; the whisper-only exemption is
+gone. Test: `test_slow_decode_does_not_stall_receive_or_pile_up_or_trip_rate_guard` in
+`tests/test_ws_transcribe.py` (a fake whose `feed()` sleeps 2s while 60 frames arrive over
+6s of real time: decode count stays in the low single digits — not ~60 — `stop->final`
+stays under a few seconds, and the rate guard never fires).
 
-## Rate guard (P2.1 carry-over, scoped down in P3)
+**Re-verified live against the real server, both engines, same reference clip** (5 s audio,
+100 ms frames at real-time cadence, via `/ws/transcribe`):
 
-A WS rate guard tracks received-audio-seconds vs. session wall-clock seconds; once >= 3 s
-of wall-clock has passed, a ratio outside 0.8-1.2 sends
-`{"type":"error","message":"browser audio sample-rate mismatch"}` and stops the session
-(catching the exact bug class found in P2.1 — capture claiming one rate while actually
-sending another). The client's `AudioContext.sampleRate` is also logged from the `start`
-message for the same reason.
+| engine | stop->final | partials along the way | final text |
+|---|---|---|---|
+| sravaani | 620 ms | 6 | `आपका ऑर्डर कन्फर्म हो गया है और डिलीवरी कल इवनिंग तक हो जाए` |
+| whisper | 9.9 s (was 89 s before this fix) | 1 | `आपका order confirm हो गया है और delivery कल evening तक हो जाएगी.` (exact) |
 
-**It only applies to the `sravaani` engine.** First implementation checked it for every
-engine, and a live test immediately caught a real bug in that: a mic session that Whisper
-decoded *correctly* (llama-swap's own logs showed `200`s with real text coming back) still
-got killed by this guard. Cause: `WhisperSession.feed()` blocks for seconds on each
-llama-swap round trip (observed 2-15 s). While the WS handler awaits that one `feed()`
-call, it isn't reading new frames, so wall-clock keeps advancing while
-`audio_seconds_fed` stalls — producing the exact same low ratio a genuine capture-rate bug
-would, with no way to tell the two apart from this signal alone. SraVaani's `feed()` is
-local and fast enough (~100-200 ms per chunk, see the latency numbers above) that it never
-falls behind its own audio arrival rate, so the guard stays meaningful there. Regression
-test: `test_rate_guard_does_not_apply_to_whisper` in `tests/test_ws_transcribe.py`.
+Whisper firing only 1 partial + 1 final-decode for a 6 s session (vs. firing roughly one
+decode per 100 ms frame — dozens — before) is the direct evidence the backlog is gone; the
+remaining 9.9 s is genuine llama-swap round-trip latency for the final segment, not queued
+backlog.
+
+**Not changed:** the per-call whisper-turbo latency itself (2-15 s observed). Warm latency
+of ~2.3 s for a 5 s clip on a GPU-backed llama-swap looks more like CPU inference than GPU —
+flagging this for Yash to check `nvidia-smi` on the llama-swap host during a request; not an
+app-side fix.
 
 ## Stack
 
@@ -282,7 +291,9 @@ uvicorn app.main:app --reload
 
 GPU-free and never load real model weights. Requires the `postgres` service running
 (`docker compose up -d postgres`); the suite creates/migrates/drops its own
-`procucev_stt_test` database via Alembic, so it never touches your dev data.
+`procucev_stt_test` database via Alembic, so it never touches your dev data. Several
+`test_ws_transcribe.py` cases exercise real (small) wall-clock delays to test the decode
+task's actual timing, so the suite takes ~1.5 min, not seconds — that's expected.
 
 ```powershell
 docker compose up -d postgres
@@ -292,8 +303,17 @@ pytest
 - `test_transcriptions_crud.py`, `test_health.py` — CRUD + search/pagination against the real
   throwaway Postgres DB.
 - `test_ws_transcribe.py` — full WS flow (start → frames → partials → stop → row saved,
-  monotonic revisions, frames-buffered-during-load) against `tests/fakes.py`'s `FakeSTTEngine`,
-  never the real SraVaani model.
+  monotonic revisions, frames-buffered-during-load, rate guard for both engines) against
+  `tests/fakes.py`'s fake engines, never the real SraVaani/Whisper. Includes
+  `test_slow_decode_does_not_stall_receive_or_pile_up_or_trip_rate_guard` — the P3.1
+  regression test: a fake whose `feed()` sleeps 2s while 60 frames arrive over 6s of real
+  time; asserts decode count stays low (not ~60), `stop->final` stays low (not ~89s), and
+  the rate guard never fires.
+- `test_whisper_engine.py` — `WhisperSession`/`WhisperEngine` in isolation via
+  `httpx.MockTransport`: cumulative previews vs. commits, silent-window skip, 25s segment
+  boundary, llama-swap 500 → `LlamaSwapError`/no crash, `GpuLease.ensure_off_gpu()` called
+  before each decode. (Pacing/in-flight serialization moved to the WS handler in P3.1, so
+  it's tested there now, not here.)
 - `test_gpu_lease.py` — `GpuLease` against a fake model + fake (manually-advanced) clock +
   `httpx.MockTransport` standing in for llama-swap: pinned-while-active, idle-TTL eviction,
   CUDA-OOM → CPU fallback, cpu-setting/no-cuda skip the unload call entirely.

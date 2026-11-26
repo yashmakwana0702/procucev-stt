@@ -68,7 +68,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             llama_swap_url=settings.llama_swap_url,
             model=settings.whisper_model,
             language=settings.whisper_language,
-            window_interval_ms=settings.window_interval_ms,
             gpu_lease=gpu_lease,
         )
         app.state.stt_engines = {"sravaani": sravaani_engine, "whisper": whisper_engine}

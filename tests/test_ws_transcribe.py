@@ -1,4 +1,14 @@
-"""WS /ws/transcribe flow tests against FakeSTTEngine (no torch, no model weights)."""
+"""WS /ws/transcribe flow tests against fake engines (no torch, no model weights).
+
+P3.1 architecture note: the WS handler's receive loop never awaits engine work -- a
+per-session background decode task does that on its own tick (see transcribe_ws.py's
+module docstring). That means partials arrive on the decode task's cadence, not 1:1 with
+frames sent; tests that care about a specific number of partials space their sends slightly
+further apart than the relevant tick interval (SRAVAANI_TICK_S = 0.1s) so each frame lands
+in its own tick, instead of asserting an exact frame-to-partial correspondence.
+"""
+
+import time
 
 import numpy as np
 import pytest
@@ -7,17 +17,20 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.main import app
 from app.models import Transcription
-from tests.fakes import AsyncFakeSTTEngine, FakeSTTEngine
+from tests.fakes import AsyncFakeSTTEngine, FakeSTTEngine, SlowAsyncFakeSTTEngine
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 SILENT_FRAME = np.zeros(1600, dtype="<i2").tobytes()  # 100 ms @ 16 kHz
+SRAVAANI_TICK_S = 0.1  # must match transcribe_ws.SRAVAANI_TICK_S
 
 
-def _install_fake_engine(startup_delay_s: float = 0.0) -> None:
+def _install_fake_engine(startup_delay_s: float = 0.0) -> FakeSTTEngine:
     app.state.settings = Settings(stt_default_engine="sravaani")
-    app.state.stt_engines = {"sravaani": FakeSTTEngine(startup_delay_s=startup_delay_s)}
+    engine = FakeSTTEngine(startup_delay_s=startup_delay_s)
+    app.state.stt_engines = {"sravaani": engine}
     app.state.gpu_lease = None
+    return engine
 
 
 async def test_start_frames_stop_saves_row_with_increasing_revisions():
@@ -30,6 +43,7 @@ async def test_start_frames_stop_saves_row_with_increasing_revisions():
         revisions = []
         for _ in range(3):
             ws.send_bytes(SILENT_FRAME)
+            time.sleep(SRAVAANI_TICK_S * 1.5)  # land each frame in its own decode tick
             msg = ws.receive_json()
             assert msg["type"] == "partial"
             revisions.append(msg["revision"])
@@ -55,25 +69,29 @@ async def test_start_frames_stop_saves_row_with_increasing_revisions():
 
 
 async def test_frames_during_startup_are_buffered_not_lost():
-    _install_fake_engine(startup_delay_s=0.2)
+    engine = _install_fake_engine(startup_delay_s=0.3)
     with TestClient(app) as test_client, test_client.websocket_connect("/ws/transcribe") as ws:
         ws.send_json({"type": "start", "engine": "sravaani"})
         assert ws.receive_json()["state"] == "loading"
 
-        # Sent while the (fake) engine is still "loading" on the worker thread -- must not
-        # be dropped once the session becomes ready.
+        # Sent while the (fake) engine is still "loading" (open_session() blocked on the
+        # worker thread) -- must not be dropped once the session becomes ready. They all
+        # land in app._pending_audio before the decode task even starts, so the first tick
+        # sees them as one combined chunk, not three separate ones.
         for _ in range(3):
             ws.send_bytes(SILENT_FRAME)
 
         assert ws.receive_json()["state"] == "ready"
 
-        partials = [ws.receive_json() for _ in range(3)]
-        assert [p["type"] for p in partials] == ["partial", "partial", "partial"]
-        assert [p["text"] for p in partials] == ["partial-1", "partial-2", "partial-3"]
+        msg = ws.receive_json()
+        assert msg["type"] == "partial"
 
         ws.send_json({"type": "stop"})
         final = ws.receive_json()
-        assert final["text"] == "final-after-3"
+        assert final["type"] == "final"
+
+    # All 3 frames' worth of audio reached the engine, combined or not.
+    assert engine.last_session.total_samples == 3 * 1600
 
 
 async def test_unknown_engine_sends_error():
@@ -121,16 +139,10 @@ async def test_rate_guard_trips_when_audio_arrives_at_3x_real_time():
     del app.state.ws_clock
 
 
-async def test_rate_guard_does_not_apply_to_whisper():
-    """Regression: a slow (whisper-like) feed() must not trip the rate guard.
-
-    Live repro: a real mic session decoded correctly by whisper (llama-swap logs showed
-    200s with real text) still got killed with "browser audio sample-rate mismatch",
-    because whisper's feed() blocks on a multi-second llama-swap round trip -- during that
-    await, wall-clock keeps advancing while audio_seconds_fed stalls, producing the exact
-    same low ratio a real capture-rate bug would. The guard is sravaani-only; this uses the
-    same 3x-mismatch clock as the sravaani trip test above and asserts it does NOT fire.
-    """
+async def test_rate_guard_applies_to_whisper_too():
+    """Re-enabled for both engines in P3.1: receive-time counting means a real capture-rate
+    mismatch shows up for whisper now too, since receive no longer stalls on its decode
+    calls (the thing that made the old whisper-only exemption necessary)."""
     app.state.settings = Settings(stt_default_engine="whisper")
     app.state.stt_engines = {"whisper": AsyncFakeSTTEngine()}
     app.state.gpu_lease = None
@@ -140,21 +152,15 @@ async def test_rate_guard_does_not_apply_to_whisper():
         ws.send_json({"type": "start", "engine": "whisper"})
         assert ws.receive_json()["state"] == "loading"
 
-        # Unlike sravaani, whisper's "ready" is deferred until the first decode succeeds
-        # (AsyncFakeSTTSession.has_decoded is True from the start, so that's the very next
-        # frame) -- send one frame first, then expect ready+partial, not ready alone.
-        ws.send_bytes(SILENT_FRAME)
-        assert ws.receive_json()["state"] == "ready"
-        assert ws.receive_json()["type"] == "partial"
-
+        msg = None
         for _ in range(80):
             ws.send_bytes(SILENT_FRAME)
             msg = ws.receive_json()
-            assert msg["type"] == "partial"  # never "error"
+            if msg["type"] == "error":
+                break
 
-        ws.send_json({"type": "stop"})
-        final = ws.receive_json()
-        assert final["type"] == "final"
+        assert msg["type"] == "error"
+        assert msg["message"] == "browser audio sample-rate mismatch"
 
     del app.state.ws_clock
 
@@ -171,6 +177,7 @@ async def test_rate_guard_does_not_trip_at_normal_real_time_rate():
 
         for _ in range(50):
             ws.send_bytes(SILENT_FRAME)
+            time.sleep(SRAVAANI_TICK_S * 1.5)
             msg = ws.receive_json()
             assert msg["type"] == "partial"
 
@@ -179,3 +186,51 @@ async def test_rate_guard_does_not_trip_at_normal_real_time_rate():
         assert final["type"] == "final"
 
     del app.state.ws_clock
+
+
+async def test_slow_decode_does_not_stall_receive_or_pile_up_or_trip_rate_guard():
+    """The core P3.1 fix: a slow (whisper-shaped) feed() must not (a) block the receive
+    loop long enough to fire the rate guard, or (b) turn into one decode call per
+    backlogged frame once it catches up. Decode count should track wall-clock/tick-cycle
+    time, not the number of frames sent; stop->final should be about one more decode step,
+    not however long draining a backlog would take.
+
+    Live repro this fixes: a real mic session correctly decoded by whisper still got killed
+    by the rate guard, because the old architecture's receive loop stalled on each slow
+    feed() call -- see README's "Rate guard" section for the full story.
+    """
+    app.state.settings = Settings(stt_default_engine="whisper", window_interval_ms=500)
+    engine = SlowAsyncFakeSTTEngine(step_sleep_s=2.0)
+    app.state.stt_engines = {"whisper": engine}
+    app.state.gpu_lease = None
+
+    with TestClient(app) as test_client, test_client.websocket_connect("/ws/transcribe") as ws:
+        ws.send_json({"type": "start", "engine": "whisper"})
+        assert ws.receive_json()["state"] == "loading"
+
+        send_start = time.monotonic()
+        n_frames = 60  # 6s of audio at 100ms/frame, sent at real-time mic cadence
+        for _ in range(n_frames):
+            ws.send_bytes(SILENT_FRAME)
+            time.sleep(0.1)
+        send_elapsed = time.monotonic() - send_start
+        assert send_elapsed < 8.0  # sending ~6s of audio took ~6s, not longer
+
+        ws.send_json({"type": "stop"})
+        stop_sent_at = time.monotonic()
+        final = ws.receive_json()
+        while final["type"] not in ("final", "error"):  # drain any still-queued partials
+            final = ws.receive_json()
+        stop_to_final_s = time.monotonic() - stop_sent_at
+
+    assert final["type"] == "final"  # not "error" -- the rate guard never fired
+    # Worst case is "await the in-flight step" (<=2s) + "feed the leftover, then finalize"
+    # (<=2s) = ~2 decode latencies, nowhere near the ~60-decode-call backlog the old
+    # architecture would have produced for 60 queued frames (would have been ~120s).
+    assert stop_to_final_s < 6.0
+
+    session = engine.last_session
+    # 60 frames over ~6s with a (tick=0.5s + step=2s) cycle: ~2-5 decode calls, not ~60.
+    assert 1 <= session.decode_count <= 6
+    # But every sample sent did eventually reach the engine, combined into fewer calls.
+    assert session.total_samples_decoded == n_frames * 1600
