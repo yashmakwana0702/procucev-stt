@@ -15,6 +15,7 @@ from app.lifecycle import dispose_engine
 from app.routers import health, transcribe_ws, transcriptions
 from app.stt.gpu_lease import GpuLease
 from app.stt.sravaani_engine import SraVaaniEngine, load_model
+from app.stt.whisper_engine import WhisperEngine
 from app.stt.worker import run_on_worker
 
 logging.basicConfig(level=logging.INFO)
@@ -46,20 +47,32 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     settings = get_settings()
     app.state.settings = settings
-    app.state.llama_swap_client = httpx.AsyncClient(timeout=5.0)
+    # 30s: whisper-turbo transcription calls observed up to ~15s cold-start on the live
+    # llama-swap server (see README's "llama-swap whisper-turbo" section), far past a
+    # typical short API timeout.
+    app.state.llama_swap_client = httpx.AsyncClient(timeout=30.0)
 
     eviction_task = None
     if not getattr(app.state, "stt_engines", None):
         model = await run_on_worker(load_model, settings.hf_token, "cpu")
-        engine = SraVaaniEngine(model, settings.sravaani_lookahead_ms)
-        app.state.stt_engines = {"sravaani": engine}
-        app.state.gpu_lease = GpuLease(
+        sravaani_engine = SraVaaniEngine(model, settings.sravaani_lookahead_ms)
+        gpu_lease = GpuLease(
             model=model,
             llama_swap_url=settings.llama_swap_url,
             gpu_idle_ttl_s=settings.gpu_idle_ttl_s,
             device_setting=settings.device,
             http_client=app.state.llama_swap_client,
         )
+        whisper_engine = WhisperEngine(
+            http_client=app.state.llama_swap_client,
+            llama_swap_url=settings.llama_swap_url,
+            model=settings.whisper_model,
+            language=settings.whisper_language,
+            window_interval_ms=settings.window_interval_ms,
+            gpu_lease=gpu_lease,
+        )
+        app.state.stt_engines = {"sravaani": sravaani_engine, "whisper": whisper_engine}
+        app.state.gpu_lease = gpu_lease
         eviction_task = asyncio.create_task(_idle_eviction_loop(app))
 
     try:

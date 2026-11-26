@@ -33,3 +33,32 @@ class FakeSTTEngine:
 
     def open_session(self) -> FakeSTTSession:
         return FakeSTTSession(self._startup_delay_s)
+
+
+class AsyncFakeSTTSession:
+    """Like FakeSTTSession, but async -- stands in for a whisper-shaped session (the WS
+    handler awaits non-sravaani sessions directly instead of dispatching to the worker
+    thread; see app/stt/base.py).
+    """
+
+    def __init__(self) -> None:
+        self.fed_count = 0
+        self.has_decoded = True
+        self.committed_text = ""
+
+    async def feed(self, pcm_f32_16k) -> str | None:
+        self.fed_count += 1
+        self.committed_text = f"partial-{self.fed_count}"
+        return self.committed_text
+
+    async def finalize(self) -> str:
+        return f"final-after-{self.fed_count}"
+
+
+class AsyncFakeSTTEngine:
+    """Fake async STTEngine, e.g. registered under app.state.stt_engines["whisper"]."""
+
+    name = "whisper"
+
+    def open_session(self) -> AsyncFakeSTTSession:
+        return AsyncFakeSTTSession()

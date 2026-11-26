@@ -101,6 +101,23 @@ class GpuLease:
         self._idle_since = None
         return True
 
+    def ensure_off_gpu(self) -> bool:
+        """Unconditionally move the model to CPU if it's on GPU, ignoring idle TTL/pin.
+
+        Called before a llama-swap call (whisper/kokoro): the 4 GB card can't hold both
+        models, and giving llama-swap priority for its own call matters more than respecting
+        SraVaani's idle timer right now. On this laptop (no CUDA), `device` is always "cpu",
+        so this is a no-op -- it only does real work on the GPU server. Returns True if it
+        actually moved anything.
+        """
+        if self._device != "cuda":
+            return False
+        self._model.to("cpu")
+        self._empty_cuda_cache()
+        self._device = "cpu"
+        self._idle_since = None
+        return True
+
     async def _unload_llama_swap(self) -> None:
         try:
             resp = await self._http.post(f"{self._llama_swap_url}/api/models/unload")

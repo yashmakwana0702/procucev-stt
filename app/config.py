@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     device: Literal["auto", "cuda", "cpu"] = "auto"
 
     whisper_model: str = "whisper-turbo"
+    # Verified live against llama-swap: language="hi" warm latency 2.26s vs 4.27s with no
+    # language hint (skips Whisper's own language-detection pass) on the same reference
+    # clip, both producing identical, accurate text. Hindi+English is this app's primary
+    # use case, so default to the faster, equally-accurate explicit hint.
+    whisper_language: str = "hi"
     window_interval_ms: int = 1000
     max_recording_s: int = 120
 

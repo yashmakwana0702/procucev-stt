@@ -1,4 +1,12 @@
-"""The STT engine seam: one Protocol, implemented by sravaani/whisper/FakeEngine."""
+"""The STT engine seam: one Protocol, implemented by sravaani/whisper/FakeEngine.
+
+`feed`/`finalize` may be sync or async depending on the engine's execution model:
+SraVaani does real blocking torch/GPU work, so its session's methods are sync and the WS
+handler dispatches them onto the single dedicated worker thread (worker.run_on_worker).
+Whisper only does async HTTP I/O against llama-swap (no local blocking work), so its
+session's methods are `async def` and the WS handler awaits them directly on the event
+loop instead. The WS handler picks the calling convention per engine name.
+"""
 
 from typing import Protocol
 

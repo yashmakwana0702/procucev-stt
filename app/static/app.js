@@ -211,6 +211,7 @@ async function startLive() {
       type: "start",
       engine: liveEngine.value,
       title: liveTitle.value.trim() || undefined,
+      sampleRate: audioContext.sampleRate,
     })
   );
   workletNode.port.onmessage = (event) => {

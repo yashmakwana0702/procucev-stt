@@ -19,7 +19,13 @@ dashboard, built for the Procucev take-home (`A-20261124-45`). Full design doc:
   the saved capture agrees with the live WS path). A separate, milder script-mixing artifact
   remains on long rambling multi-language test speech — confirmed to be model behavior (not
   a pipeline bug) via gain-normalization (rules out SNR) and offline/live agreement.
-- P3 (whisper engine), P4 (TTS), P5 (deploy) are not started yet.
+- **P3 (this phase): done.** WhisperEngine (windowed pseudo-streaming via llama-swap's
+  `whisper-turbo`), behind the same `STTEngine`/`STTSession` seam as SraVaani; engine
+  dropdown + history column were already in place from P2. Carry-over from P2.1: a rate
+  guard in `/ws/transcribe` that catches a capture pipeline whose real audio rate doesn't
+  match what it claims (exactly the bug class found in P2.1), plus logging the client's
+  reported `AudioContext.sampleRate`.
+- P4 (TTS), P5 (deploy) are not started yet.
 
 ## Dev environment
 
@@ -170,8 +176,79 @@ GET  {LLAMA_SWAP_URL}/v1/models
 POST {LLAMA_SWAP_URL}/api/models/unload
   -> 200 {"msg":"ok"}
 ```
-`whisper-turbo`'s transcription request/response shape and `kokoro`'s speech params/voice id are
-deferred to P3/P4 respectively (out of scope for what P2 actually calls).
+
+### `whisper-turbo` transcription (verified live, P3)
+
+`POST {LLAMA_SWAP_URL}/v1/audio/transcriptions`, multipart `file` (WAV) + `model=whisper-turbo`
+(+ optional `language`) → `{"text": "..."}` (plain OpenAI-compatible shape, no segments/language
+unless you ask for `response_format=verbose_json`, which we don't need).
+
+Tested against the same 16 kHz reference clip (reference text: "आपका order confirm हो गया है, और
+delivery कल evening तक हो जाएगी।"):
+
+| call | latency | text |
+|---|---|---|
+| 1st (cold — model not yet loaded on llama-swap's GPU) | 14.75 s | आपका order confirm हो गया है और delivery कल evening तक हो जाएगी. |
+| 2nd (warm, no `language`) | 4.27 s | (identical) |
+| 3rd (warm, `language=hi`) | 2.26 s | (identical) |
+
+All three produced identical, essentially-correct text (word-for-word, differing only in
+trailing punctuation from the reference). `language=hi` is ~1.9x faster than no hint with no
+accuracy cost — it skips Whisper's own language-detection pass — so it's the default
+(`WHISPER_LANGUAGE=hi`). Cold start (14.75 s) matters for the UX: the first window request in
+any session pays it, hence `{"type":"status","state":"loading"}` stays up until that first
+response returns rather than flipping to "ready" immediately.
+
+`kokoro`'s speech params/voice id are deferred to P4 (out of scope for what P3 actually calls).
+
+### WhisperEngine end-to-end check (internal — teammates were in a meeting, so run by the
+### agent via a WS script rather than a live mic)
+
+Pushed the same reference clip through the real server's `/ws/transcribe` (`engine=whisper`)
+as 100 ms frames at real-time cadence. **Final text matched the reference almost exactly:**
+`आपका order confirm हो गया है और delivery कल evening तक हो जाएगी.` — and the 42 partials
+along the way visibly refine as Whisper re-decodes a longer, more complete window each time
+(expected pseudo-streaming behavior: Whisper decodes best on complete utterances, so early
+partials on short/truncated windows are rougher).
+
+**But `stop->final` took 89 s for a 5 s clip.** Cause: `WINDOW_INTERVAL_MS=1000` assumes each
+window decode finishes well within 1 second; the verified live latency is 2-11 s per call.
+"Skip the tick if a request is already in flight" (as specced) correctly prevents concurrent
+request pile-up, but it can't prevent a *backlog* — frames keep queuing while one slow decode
+is in flight, and each queued tick that becomes due the instant the server catches up fires
+another multi-second call. For this 5 s clip that compounded into ~90 s of real session time
+before `stop` (sent right after the audio) finally got processed. The final result was
+correct throughout; this is a real-time/throughput characteristic, not a correctness bug.
+
+**Not fixed now** (flagging per the brief's spirit rather than scope-creeping): the simplest
+mitigation is raising `WINDOW_INTERVAL_MS` to something closer to the observed per-call
+latency (e.g. 3000-5000 ms) so fewer, larger windows are attempted — reduces backlog pressure
+but doesn't eliminate it for long utterances on a slow/cold llama-swap. A deeper fix would
+need either a faster warm backend or decoupling window-partial decode from the main feed loop
+(background task + a way to push a partial to the client asynchronously, as discussed and
+deliberately not built in the architecture notes above to keep `feed()` uniformly awaitable
+and simple to test).
+
+## Rate guard (P2.1 carry-over, scoped down in P3)
+
+A WS rate guard tracks received-audio-seconds vs. session wall-clock seconds; once >= 3 s
+of wall-clock has passed, a ratio outside 0.8-1.2 sends
+`{"type":"error","message":"browser audio sample-rate mismatch"}` and stops the session
+(catching the exact bug class found in P2.1 — capture claiming one rate while actually
+sending another). The client's `AudioContext.sampleRate` is also logged from the `start`
+message for the same reason.
+
+**It only applies to the `sravaani` engine.** First implementation checked it for every
+engine, and a live test immediately caught a real bug in that: a mic session that Whisper
+decoded *correctly* (llama-swap's own logs showed `200`s with real text coming back) still
+got killed by this guard. Cause: `WhisperSession.feed()` blocks for seconds on each
+llama-swap round trip (observed 2-15 s). While the WS handler awaits that one `feed()`
+call, it isn't reading new frames, so wall-clock keeps advancing while
+`audio_seconds_fed` stalls — producing the exact same low ratio a genuine capture-rate bug
+would, with no way to tell the two apart from this signal alone. SraVaani's `feed()` is
+local and fast enough (~100-200 ms per chunk, see the latency numbers above) that it never
+falls behind its own audio arrival rate, so the guard stays meaningful there. Regression
+test: `test_rate_guard_does_not_apply_to_whisper` in `tests/test_ws_transcribe.py`.
 
 ## Stack
 
@@ -238,16 +315,20 @@ pytest
 
 ### WS /ws/transcribe contract
 
-Client → server: text `{"type":"start","engine":"sravaani"|"whisper","title"?}`, binary PCM16 LE
-mono 16 kHz frames, text `{"type":"stop"}`.
+Client → server: text `{"type":"start","engine":"sravaani"|"whisper","title"?,"sampleRate"?}`
+(`sampleRate` is the client's real `AudioContext.sampleRate`, logged server-side — a P2.1
+carry-over so a future capture-rate bug shows up in logs immediately), binary PCM16 LE mono
+16 kHz frames, text `{"type":"stop"}`.
 
-Server → client: `{"type":"status","state":"loading"|"ready","device"}`,
-`{"type":"partial","text","revision"}` (text is cumulative, not a delta — see SraVaani notes
-above), `{"type":"final","text","revision","transcription_id"}`, `{"type":"error","message"}`.
-`revision` increases monotonically per connection across both partials and the final; the client
-ignores any message whose revision isn't greater than the last one it rendered. Frames that
-arrive before the session is ready (GpuLease still acquiring) are buffered server-side and fed
-in order once ready — the first ~1s of audio is never dropped.
+Server → client: `{"type":"status","state":"loading"|"ready","device"}` (for `whisper`,
+"ready" is held back until the first llama-swap call actually succeeds, not sent eagerly —
+cold start observed up to ~15 s), `{"type":"partial","text","revision"}` (text is cumulative,
+not a delta — see SraVaani notes above), `{"type":"final","text","revision","transcription_id"}`,
+`{"type":"error","message"}`. `revision` increases monotonically per connection across both
+partials and the final; the client ignores any message whose revision isn't greater than the
+last one it rendered. Frames that arrive before the session is ready (GpuLease still
+acquiring, for sravaani) are buffered server-side and fed in order once ready — the first ~1s
+of audio is never dropped.
 
 ## Known limits / deviations so far
 
@@ -255,8 +336,14 @@ in order once ready — the first ~1s of audio is never dropped.
   [Mic capture bug investigation](#mic-capture-bug-investigation-p21), point 5. Confirmed
   model behavior under adversarial test input, not a pipeline bug; not re-verified with a
   final clean short-sentence retest (deferred, see that section's last paragraph).
-- `whisper-turbo`'s transcription request/response shape and `kokoro`'s speech params/voice id
-  are deferred to P3/P4 — not needed for P2 and not yet verified.
+- `kokoro`'s speech params/voice id are deferred to P4 — not needed for P3 and not yet
+  verified.
+- Whisper's UI feedback during a slow window is just the stale previous partial (or nothing,
+  pre-first-decode) with no "processing" indicator — the client can't tell "still capturing"
+  apart from "backend is slow right now." Noted live while testing; a `{"type":"status",
+  "state":"processing"}` event (sent when a decode call starts, distinct from
+  `"ready"`/`"loading"`) would fix this but wasn't requested as part of P3 scope, so it
+  wasn't built — flag if wanted for P4/P5.
 - `.to("cuda")` on the TorchScript-wrapped SraVaani model is a code-read finding (see above), not
   empirically verified — this laptop has no GPU. Watch this specifically when P5 deploys to the
   real GPU server; GpuLease's OOM fallback exists as the safety net if it doesn't hold.
