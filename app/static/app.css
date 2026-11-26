@@ -71,3 +71,27 @@ td.editable[contenteditable="true"] {
 button {
   cursor: pointer;
 }
+
+.live-controls {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.live-controls input {
+  flex: 1;
+  min-width: 10rem;
+}
+
+#mic-button.recording {
+  background: #d33;
+  color: white;
+}
+
+.live-partial {
+  min-height: 1.5rem;
+  margin-top: 0.75rem;
+  font-style: italic;
+  color: #555;
+}

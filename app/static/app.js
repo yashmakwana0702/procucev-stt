@@ -135,3 +135,114 @@ newForm.addEventListener("submit", async (event) => {
 });
 
 fetchPage();
+
+// --- Live transcription (mic -> AudioWorklet -> WS /ws/transcribe) ---
+
+const micButton = document.getElementById("mic-button");
+const liveStatus = document.getElementById("live-status");
+const livePartial = document.getElementById("live-partial");
+const liveTitle = document.getElementById("live-title");
+const liveEngine = document.getElementById("live-engine");
+
+let liveSession = null; // { ws, lastRevision, stream, audioContext, workletNode }
+
+function waitForOpen(ws) {
+  return new Promise((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(), { once: true });
+    ws.addEventListener(
+      "error",
+      () => reject(new Error(`WebSocket connection to ${ws.url} failed`)),
+      { once: true }
+    );
+  });
+}
+
+async function startLive() {
+  // Request mic access directly in response to the click (not inside a WS callback), so
+  // the permission prompt fires immediately and any failure here reaches the outer
+  // try/catch instead of becoming a silently-swallowed rejection in an event handler.
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const audioContext = new AudioContext();
+  await audioContext.audioWorklet.addModule("/pcm-worklet.js");
+  const source = audioContext.createMediaStreamSource(stream);
+  const workletNode = new AudioWorkletNode(audioContext, "pcm-worklet");
+
+  const ws = new WebSocket(`${location.origin.replace(/^http/, "ws")}/ws/transcribe`);
+  liveSession = { ws, lastRevision: -1, stream, audioContext, workletNode };
+
+  ws.addEventListener("message", (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.type === "status") {
+      liveStatus.textContent = `${msg.state}${msg.device ? ` (${msg.device})` : ""}`;
+    } else if (msg.type === "partial") {
+      if (msg.revision <= liveSession.lastRevision) return; // ignore stale/out-of-order
+      liveSession.lastRevision = msg.revision;
+      livePartial.textContent = msg.text;
+    } else if (msg.type === "final") {
+      if (msg.revision > liveSession.lastRevision) {
+        liveSession.lastRevision = msg.revision;
+        livePartial.textContent = msg.text;
+      }
+      const elapsedMs = liveSession.stopSentAt
+        ? Math.round(performance.now() - liveSession.stopSentAt)
+        : null;
+      liveStatus.textContent = elapsedMs !== null ? `saved (stop->final: ${elapsedMs} ms)` : "saved";
+      liveSession = null;
+      state.offset = 0;
+      fetchPage();
+    } else if (msg.type === "error") {
+      liveStatus.textContent = `error: ${msg.message}`;
+    }
+  });
+
+  ws.addEventListener("close", () => stopLiveMedia());
+
+  await waitForOpen(ws);
+  ws.send(
+    JSON.stringify({
+      type: "start",
+      engine: liveEngine.value,
+      title: liveTitle.value.trim() || undefined,
+    })
+  );
+  workletNode.port.onmessage = (event) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(event.data);
+  };
+  source.connect(workletNode);
+}
+
+function stopLiveMedia() {
+  if (!liveSession) return;
+  liveSession.workletNode?.port.close();
+  liveSession.workletNode?.disconnect();
+  liveSession.audioContext?.close();
+  liveSession.stream?.getTracks().forEach((t) => t.stop());
+}
+
+function stopLive() {
+  if (!liveSession) return;
+  if (liveSession.ws.readyState === WebSocket.OPEN) {
+    liveSession.stopSentAt = performance.now();
+    liveSession.ws.send(JSON.stringify({ type: "stop" }));
+  }
+  stopLiveMedia();
+}
+
+micButton.addEventListener("click", async () => {
+  if (liveSession) {
+    stopLive();
+    micButton.textContent = "🎙 Start";
+    micButton.classList.remove("recording");
+    return;
+  }
+  livePartial.textContent = "";
+  liveStatus.textContent = "connecting";
+  try {
+    await startLive();
+    micButton.textContent = "⏹ Stop";
+    micButton.classList.add("recording");
+  } catch (err) {
+    liveStatus.textContent = `error: ${err.message}`;
+    liveSession = null;
+  }
+});

@@ -1,13 +1,18 @@
-"""Health endpoint test (DB reachable, llama-swap not running in this test env)."""
+"""Health endpoint test.
+
+llama-swap reachability depends on the real network (Tailscale), so this only checks the
+DB (always real, always GPU/network-free) and the response shape, not a fixed llama_swap
+value.
+"""
 
 import pytest
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
-async def test_health_reports_db_up_and_llama_swap_down(client):
+async def test_health_reports_db_up(client):
     resp = await client.get("/api/health")
     assert resp.status_code == 200
     body = resp.json()
     assert body["db"] is True
-    assert body["llama_swap"] is False
+    assert isinstance(body["llama_swap"], bool)

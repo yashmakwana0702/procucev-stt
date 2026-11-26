@@ -26,7 +26,8 @@ async def list_transcriptions(
     base_stmt = select(Transcription)
     count_stmt = select(func.count()).select_from(Transcription)
     if q:
-        pattern = f"%{q}%"
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
         clause = or_(Transcription.title.ilike(pattern), Transcription.text.ilike(pattern))
         base_stmt = base_stmt.where(clause)
         count_stmt = count_stmt.where(clause)
@@ -44,7 +45,18 @@ async def get_transcription(session: AsyncSession, transcription_id: uuid.UUID) 
 
 async def create_transcription(session: AsyncSession, data: TranscriptionCreate) -> Transcription:
     """Create a manually-entered transcription row (engine='manual')."""
-    row = Transcription(title=data.title, text=data.text, raw_text=data.text, engine="manual")
+    return await create_from_engine(session, title=data.title, text=data.text, engine="manual")
+
+
+async def create_from_engine(
+    session: AsyncSession,
+    title: str,
+    text: str,
+    engine: str,
+    duration_ms: int | None = None,
+) -> Transcription:
+    """Create a finalized transcription row from a live STT session."""
+    row = Transcription(title=title, text=text, raw_text=text, engine=engine, duration_ms=duration_ms)
     session.add(row)
     await session.commit()
     await session.refresh(row)

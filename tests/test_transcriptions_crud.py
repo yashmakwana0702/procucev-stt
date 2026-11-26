@@ -85,6 +85,17 @@ async def test_search_filters_by_title_or_text(client):
     assert case_insensitive.json()["total"] == 2
 
 
+async def test_search_escapes_like_wildcards(client):
+    await client.post("/api/transcriptions", json={"title": "100% done", "text": "x"})
+    await client.post("/api/transcriptions", json={"title": "normal title", "text": "y"})
+
+    literal_percent = await client.get("/api/transcriptions", params={"q": "100%"})
+    assert literal_percent.json()["total"] == 1
+
+    literal_underscore = await client.get("/api/transcriptions", params={"q": "_"})
+    assert literal_underscore.json()["total"] == 0
+
+
 async def test_create_rejects_empty_title(client):
     resp = await client.post("/api/transcriptions", json={"title": "", "text": "x"})
     assert resp.status_code == 422

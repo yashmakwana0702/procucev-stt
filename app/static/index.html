@@ -13,6 +13,20 @@
   </header>
 
   <main>
+    <section id="live" class="card">
+      <h2>Live transcription</h2>
+      <div class="live-controls">
+        <input id="live-title" type="text" placeholder="Title (optional)" />
+        <select id="live-engine">
+          <option value="sravaani">SraVaani (default)</option>
+          <option value="whisper">Whisper (llama-swap)</option>
+        </select>
+        <button id="mic-button" type="button">&#127908; Start</button>
+        <span id="live-status"></span>
+      </div>
+      <p id="live-partial" class="live-partial"></p>
+    </section>
+
     <section id="new-transcription" class="card">
       <h2>New (manual) entry</h2>
       <form id="new-form">
