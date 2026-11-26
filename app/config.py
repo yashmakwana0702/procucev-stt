@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     tts_model: str = "kokoro"
     tts_voice: str = ""
 
+    # Debugging aid only: when true, each /ws/transcribe session's received audio is saved
+    # as a WAV under debug/ (gitignored) for comparing what the server actually received
+    # against what was spoken. Off by default; never enable in a deployed/shared instance.
+    debug_save_audio: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:

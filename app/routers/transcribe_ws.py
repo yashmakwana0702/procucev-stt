@@ -20,6 +20,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.db import get_session
 from app.services import transcription_service
+from app.stt.debug_audio import save_session_audio
 from app.stt.worker import run_on_worker
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ class TranscribeConnection:
         self._started_at: float | None = None
         self._buffered_frames: list[bytes] = []
         self._ready = False
+        self._debug_chunks: list[np.ndarray] = []
 
     async def run(self) -> None:
         await self._ws.accept()
@@ -117,6 +119,8 @@ class TranscribeConnection:
 
     async def _feed(self, raw: bytes) -> None:
         pcm = _pcm16_bytes_to_f32(raw)
+        if self._app_state.settings.debug_save_audio:
+            self._debug_chunks.append(pcm)
         text = await run_on_worker(self._session.feed, pcm)
         if text is not None:
             self._revision += 1
@@ -131,6 +135,10 @@ class TranscribeConnection:
         duration_ms = (
             int((time.monotonic() - self._started_at) * 1000) if self._started_at else None
         )
+
+        if self._app_state.settings.debug_save_audio and self._debug_chunks:
+            debug_path = save_session_audio(self._debug_chunks, self._engine_name or "unknown")
+            logger.info("debug audio saved: %s", debug_path)
 
         async for db in get_session():
             row = await transcription_service.create_from_engine(

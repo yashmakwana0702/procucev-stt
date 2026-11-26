@@ -162,6 +162,14 @@ async function startLive() {
   // the permission prompt fires immediately and any failure here reaches the outer
   // try/catch instead of becoming a silently-swallowed rejection in an event handler.
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  // Deliberately NOT `new AudioContext({ sampleRate: 16000 })`: on this browser/OS it
+  // silently fails to resample a *live* getUserMedia MediaStreamSource to match a
+  // non-native context rate -- audioContext.sampleRate reports 16000, the worklet's
+  // `sampleRate` global reports 16000, but the samples arriving are still at the mic's
+  // native rate (e.g. 48 kHz), so treating them as already-16kHz triples playback speed
+  // and scrambles the phonemes beyond recognition (confirmed: a 23s capture of a ~8s
+  // sentence, a near-exact 48000/16000 = 3x inflation). Always use the context's native
+  // rate and always resample explicitly in the worklet instead of trusting the browser.
   const audioContext = new AudioContext();
   await audioContext.audioWorklet.addModule("/pcm-worklet.js");
   const source = audioContext.createMediaStreamSource(stream);

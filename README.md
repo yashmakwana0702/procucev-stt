@@ -10,10 +10,15 @@ dashboard, built for the Procucev take-home (`A-20261124-45`). Full design doc:
   HTML/JS dashboard (list/search/paginate/inline-edit/delete/new-from-text).
 - **P2 (this phase): done.** Live SraVaani-0.5-live STT — AudioWorklet mic capture, WS
   `/ws/transcribe`, GpuLease, single STT worker thread, final saved on stop.
-  Manually verified end to end on this CPU-only laptop: spoke a Hinglish sentence, got
-  `saved (stop->final: 250 ms)`, and the row persisted correctly
-  (`engine="sravaani"`, `duration_ms=17875`, text mixing Devanagari/Latin as expected of this
-  model — see [Known limits](#known-limits--deviations-so-far) for the one rough edge seen).
+- **P2.1 (mic capture bug investigation): done.** The first smoke test's transcript was
+  garbled well beyond the model's documented WER. Root-caused and fixed a real capture bug;
+  see [Mic capture bug investigation](#mic-capture-bug-investigation-p21) for the full
+  writeup — short version: `new AudioContext({sampleRate: 16000})` silently fails to
+  resample a *live* getUserMedia source on this browser/OS, so audio arrived at 3x speed and
+  was unrecognizable. Fixed and confirmed (duration now correct, offline `transcribe()` on
+  the saved capture agrees with the live WS path). A separate, milder script-mixing artifact
+  remains on long rambling multi-language test speech — confirmed to be model behavior (not
+  a pipeline bug) via gain-normalization (rules out SNR) and offline/live agreement.
 - P3 (whisper engine), P4 (TTS), P5 (deploy) are not started yet.
 
 ## Dev environment
@@ -71,6 +76,90 @@ not the ~900 MB weights) before writing `app/stt/sravaani_engine.py`:
   — flag this as the one thing to specifically watch in P5 (deploy onto the real GPU box).
 - Requires `torch`, `transformers`, `sentencepiece`, `soundfile`, `numpy` (added to
   `requirements.txt`); MIT licensed, gated (needs `HF_TOKEN`).
+
+### `stream_audio` latency on this CPU (`scripts/measure_sravaani_latency.py`)
+
+Per-call latency for one `stream_audio()` call (0.56 s audio chunk, 480 ms lookahead),
+measured at 10 s / 60 s / 120 s of continuous synthetic audio on this laptop's CPU:
+
+| elapsed audio | call latency | vs. chunk duration (0.56 s) |
+|---|---|---|
+| 10 s | 121 ms | 4.6x real-time margin |
+| 60 s | 130 ms | 4.3x real-time margin |
+| 120 s | 193 ms | 2.9x real-time margin |
+
+Grows ~1.6x from 10 s to 120 s (consistent with recomputing mel features over the whole
+buffered stream every call — cost is a function of total elapsed audio, not just the new
+chunk). It stays comfortably real-time-safe through `MAX_RECORDING_S=120`, but the trend is
+monotonic, not flat: a session well past 120 s would eventually stop being real-time-safe on
+this CPU. **Not building this now** (out of today's scope), but if it needs addressing later:
+finalize the current stream and open a fresh one after a period of silence (VAD-gated), so
+each stream's `state.audio` buffer — and therefore each `stream_audio` call's feature-extract
+cost — resets periodically instead of growing for the whole session.
+
+## Mic capture bug investigation (P2.1)
+
+The P2 smoke test produced a transcript garbled well beyond SraVaani's documented ~19-22%
+Hindi WER. Treated as a bug, not model noise, until proven otherwise:
+
+1. **Reference A/B, offline vs. streaming** (`tests/test_sravaani_reference.py`, opt-in
+   `pytest -m slow`): resampled `parler__hinglish_mixed.wav` (44.1 kHz) to 16 kHz with
+   `torchaudio.functional.resample(..., resampling_method="sinc_interp_kaiser")` (proper
+   anti-aliasing), then compared `model.transcribe()` against the same audio pushed through
+   `/ws/transcribe` as 100 ms PCM16 frames:
+   ```
+   reference:  आपका order confirm हो गया है, और delivery कल evening तक हो जाएगी।
+   offline:    आपका ऑर्डर कन्फर्म हो गया है और डिलीवरी कल इवनिंग तक हो जाए
+   streaming:  आपका ऑर्डर कन्फर्म हो गया है और डिलीवरी कल इवनि तक हो जाए
+   similarity: 0.983
+   ```
+   Clean, near-identical, and reasonably close to the reference text. **This proved the
+   server-side streaming/feed path itself was correct** — the bug had to be in capture.
+
+2. **Fixed the resampler's aliasing** (as instructed): `pcm-worklet.js` was decimating by
+   sample-skipping with no low-pass filter, aliasing 8-24 kHz content into the speech band.
+   Added a biquad low-pass (cutoff just under 8 kHz) before decimation.
+
+3. **Added `DEBUG_SAVE_AUDIO`** (`app/stt/debug_audio.py`): when true, each WS session's
+   received audio is saved to `debug/<timestamp>_<engine>.wav` (gitignored). Re-ran the mic
+   smoke test — **still garbled**, and now with an even stranger script (Meetei Mayek). This
+   ruled out "it was just the aliasing" and pointed at something else in capture.
+
+4. **Found the real bug** by inspecting the saved WAV: duration was **23.4 s** for a sentence
+   that took roughly 7-8 s to speak — almost exactly a 3x inflation (48000/16000 = 3). The
+   `new AudioContext({ sampleRate: 16000 })` requested in step 2's fix reports
+   `audioContext.sampleRate === 16000` and the worklet's `sampleRate` global agrees, but on
+   this browser/OS the browser does **not** actually resample a *live* `getUserMedia`
+   `MediaStreamSource` to match a non-native context rate — it still delivers samples at the
+   mic's native rate (e.g. 48 kHz) while claiming 16000. Treating those as already-16kHz
+   triples playback speed, which scrambles phonemes into something a 63-language tokenizer
+   will happily render as *some* script, just not the right one.
+   **Fix:** stopped requesting a custom context rate entirely. `app.js` now always uses
+   `new AudioContext()` (native rate), and `pcm-worklet.js` always does its own
+   low-pass-then-decimate based on the *actual* native rate it observes (the "fallback" from
+   step 2 is now the only path, except on the rare device whose native rate is already
+   16 kHz). Re-ran the smoke test: saved-WAV duration came back to a sane **16.6 s** for a
+   longer rambling sentence — the 3x inflation is gone and confirmed fixed.
+
+5. **Remaining script-mixing is model behavior, not a bug.** Even after the fix, free-form
+   rambling multi-language test speech (one take literally said "...I mean Tamil...Telugu
+   wrong" out loud) still produced script-mixed output (Tamil/Telugu/Bengali tokens). Two
+   checks rule out a remaining pipeline bug: (a) **SNR is fine** — noise floor was ~125x
+   quieter than speech, and gain-normalizing the captured audio to peak barely changed the
+   output; (b) **offline `transcribe()` on the exact saved WAV reproduces the same
+   script-mixed text as the live WS path**, i.e. capture → streaming → decode are all
+   internally consistent now, agreeing with each other on whatever is actually in the audio.
+   A 63-language multi-script CTC model given long, topic-jumping, language-naming
+   free-form speech choosing odd scripts for some syllables is consistent with its
+   documented limitations, not with a software defect. The clean reference clip (step 1,
+   single topic, clearly enunciated) produced zero such artifacts both offline and live.
+
+**Net result:** one real, now-fixed capture bug (3x speed distortion); the aliasing fix from
+step 2 was also real and worth keeping, but wasn't the actual root cause of the garbling. A
+short, single-topic, clearly-enunciated sentence was not re-tested after the final fix (the
+developer judged the existing evidence — correct duration, offline/live agreement, clean
+reference-clip pipeline — sufficient and deferred a confirmatory clean retake); if that
+matters before sign-off, it's a 30-second manual check against `/ws/transcribe`.
 
 ## llama-swap API (verified live over Tailscale from this laptop)
 
@@ -131,6 +220,10 @@ pytest
 - `test_gpu_lease.py` — `GpuLease` against a fake model + fake (manually-advanced) clock +
   `httpx.MockTransport` standing in for llama-swap: pinned-while-active, idle-TTL eviction,
   CUDA-OOM → CPU fallback, cpu-setting/no-cuda skip the unload call entirely.
+- `test_sravaani_reference.py` — **opt-in, not in the default run** (`pytest -m slow`):
+  loads the real ~900 MB SraVaani weights (needs `HF_TOKEN`) and compares `model.transcribe()`
+  offline against the same audio pushed through `/ws/transcribe` as 100 ms frames. Isolates the
+  streaming/feed path from the mic capture path.
 
 ## API
 
@@ -158,11 +251,10 @@ in order once ready — the first ~1s of audio is never dropped.
 
 ## Known limits / deviations so far
 
-- The manual smoke test's transcript included a stray Bengali-script word
-  (`আচ্ছা`) and an odd merged token (`submitang`) in an otherwise-Hindi/English sentence.
-  This matches the model card's documented limitations (63-language multi-script tokenizer,
-  causal per-stream normalization settling over the first few words), not a bug in our
-  integration — flagging it here rather than treating it as P2 scope.
+- Script-mixing on long, topic-jumping, multi-language free-form speech — see
+  [Mic capture bug investigation](#mic-capture-bug-investigation-p21), point 5. Confirmed
+  model behavior under adversarial test input, not a pipeline bug; not re-verified with a
+  final clean short-sentence retest (deferred, see that section's last paragraph).
 - `whisper-turbo`'s transcription request/response shape and `kokoro`'s speech params/voice id
   are deferred to P3/P4 — not needed for P2 and not yet verified.
 - `.to("cuda")` on the TorchScript-wrapped SraVaani model is a code-read finding (see above), not
