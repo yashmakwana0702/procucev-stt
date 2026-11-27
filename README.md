@@ -1,8 +1,55 @@
 # Procucev STT
 
 Real-time Hindi + English speech-to-text web app with Postgres-backed history and a CRUD
-dashboard, built for the Procucev take-home (`A-20261124-45`). Full design doc:
-[`docs/PLAN.md`](docs/PLAN.md).
+dashboard, built for the Procucev take-home (`A-20261124-45`). Live at
+**https://procucev.warlord0702.xyz**. Full design doc: [`docs/PLAN.md`](docs/PLAN.md).
+
+## Architecture
+
+```
+Browser mic ──AudioWorklet (16kHz PCM16)──► WS /ws/transcribe ──► FastAPI app
+                                                                      │
+                          ┌───────────────────────────────────────┬──┴──────────────┐
+                          │                                       │                 │
+                   SraVaani-0.5-live                    llama-swap (whisper-turbo,   │
+                   (in-process, GpuLease)                kokoro) — never exposed     │
+                          │                               to the browser             │
+                          └──────────────┬────────────────────────┘                  │
+                                         GPU (4GB, shared, one model at a time)       │
+                                                                                       │
+                                                                  Postgres ◄───────────┘
+                                                              (final transcriptions only)
+
+Public: Cloudflare tunnel → nginx (procucev.warlord0702.xyz) → app container (host-internal
+network only — Postgres and llama-swap are never reachable from outside).
+```
+
+## Model choices, with the reasoning
+
+CPU benchmark (`indic_bench/REPORT.md`, FLEURS test set, Hindi/Marathi, 2 vCPU):
+
+| Model | Hindi WER | RTF | Streaming |
+|---|---|---|---|
+| IndicConformer-600M CTC | **13.2%** | **0.15** | no (utterance-level) |
+| SraVaani-0.5-live, 480ms lookahead | 17.0% | 0.80 | **yes**, 100ms pushes |
+| Whisper large-v3-turbo int8 | 32.8% | 1.52 | no |
+
+IndicConformer is the more accurate, faster CPU option — but it's not streaming. The brief
+asks for *real-time* transcription with partials as the user speaks, which only SraVaani
+and (pseudo-streaming) Whisper actually do; IndicConformer is out of scope for exactly that
+reason (see `docs/PLAN.md`'s "Not in this build" list). **SraVaani is the default STT**
+because it's the only model here with genuine low-latency partials. **Whisper (via
+llama-swap) is the comparison engine** — windowed pseudo-streaming, worse Hindi accuracy,
+but useful as a second opinion and for its own tradeoffs (see
+[P3.1](#p31-decoupling-receive-from-decode-one-root-cause-two-symptoms) for the
+architecture work this engine required). **Kokoro is the TTS** — the bench's TTS
+intelligibility round-trip (synthesize → re-transcribe, compare text) showed Kokoro's
+Hindi voice (`hf_alpha`) is clean on Hindi/Hinglish but **degrades on English words**
+("will be delivered" → "उुल बी दिलिवथ" in one bench clip); Indic Parler-TTS keeps English
+clean but is GPU-only and ~18x slower on CPU, not worth it for this app's scope. This
+matches what P4 found live: `hf_alpha` vs `af_heart` is a real accuracy tradeoff on the
+embedded English words, not just an accent choice — Yash is picking the final default after
+listening to both (`debug/reference_hf_alpha.wav` / `debug/reference_af_heart.wav`).
 
 ## Status
 
@@ -39,7 +86,12 @@ dashboard, built for the Procucev take-home (`A-20261124-45`). Full design doc:
   sentence-split Play/Stop in the UI, GpuLease integration. Also found and fixed a
   pre-existing bug in `main.py`'s lifespan that was silently clobbering any test's
   pre-set `app.state.settings` — see below.
-- P5 (deploy) is not started yet.
+- **P5 (this phase): done.** Deployed to the real GPU server over SSH/Tailscale — CUDA
+  container, public URL via nginx + Cloudflare tunnel, public-exposure guardrails
+  (`MAX_CONCURRENT_SESSIONS`, `MAX_RECORDING_S` now actually enforced), full GPU
+  verification (`.to("cuda")`, idle-eviction frees VRAM, llama-swap-unload-before-GPU,
+  CPU fallback under real GPU pressure, whisper-turbo confirmed GPU-accelerated). See
+  [P5: deploy](#p5-deploy--docs) below. **Public URL:** https://procucev.warlord0702.xyz
 
 ## Dev environment
 
@@ -364,6 +416,104 @@ text-too-long → 422, empty text → 422, unknown voice → 422, upstream failu
 `app.state.stt_engines` too, so `TestClient`'s lifespan startup doesn't try to load the real
 SraVaani model just because a TTS test doesn't care about STT.
 
+## P5: deploy + docs
+
+Deployed directly on the real GPU server over SSH/Tailscale (reachable once Yash shared
+the host) rather than producing a runbook for someone else to run — see
+[`DEPLOY.md`](DEPLOY.md) for the exact steps, written from what was actually done.
+
+### Public-exposure guardrails (no auth)
+
+- `MAX_CONCURRENT_SESSIONS=2` — a 3rd simultaneous `/ws/transcribe` start gets
+  `{"type":"error","message":"server busy, try again"}` instead of being accepted.
+  Verified live: opened 2 sessions, a 3rd was correctly rejected, and `active_sessions`
+  returned to 0 after both closed (no leak).
+- `MAX_RECORDING_S=120` — was only a config field before P5; **now actually enforced**: a
+  session past the cap auto-finalizes (saves whatever was captured) instead of a no-auth
+  public link being able to hold a slot open indefinitely.
+- `TTS` 1000-char cap — already enforced since P4 (`Field(max_length=1000)`).
+- Postgres (127.0.0.1 only, no host port needed beyond that) and llama-swap (reached via
+  the `private_ai_net` Docker network, never a host port) are not reachable from outside
+  the app container itself.
+
+### Container
+
+CUDA-enabled Dockerfile (torch installed from the `cu121` wheel index first — see the
+Dockerfile for why), NVIDIA runtime via `deploy.resources.reservations.devices` in compose,
+named volumes for Postgres data and the HF cache (weights persist across restarts, don't
+re-download), `restart: unless-stopped`, `HF_TOKEN` from the deploy `.env` only (never baked
+into the image — confirmed via `.dockerignore` excluding `.env*`).
+
+**Real networking wrinkle found and fixed:** the first deploy used `network_mode: host`
+for the app (simplest-looking way to reach both the GPU and `127.0.0.1`-bound host
+services). It silently broke llama-swap connectivity: this host has **two different
+services both claiming host port 8080** (llama-swap and an unrelated qBittorrent
+instance) — whichever bound first wins, and `curl 127.0.0.1:8080/v1/models` was actually
+hitting qBittorrent's web UI, not llama-swap, producing a bizarre
+`"Unacceptable file type, only regular file is allowed."` 500 that looked like an app bug
+at first. Fixed by dropping host networking entirely and joining the app container to
+llama-swap's actual Docker network (`private_ai_net`), reaching it by container name
+(`http://llama-swap:8080`) instead of a contested host port — also just more idiomatic
+Docker than host networking was.
+
+### GPU verification (what P2 couldn't test on a laptop)
+
+All measured live on the deploy host (GTX 1650 Ti, 4 GB VRAM) via `nvidia-smi` and the
+app's own logs, pushing the reference clip through `/ws/transcribe`:
+
+| Check | Result |
+|---|---|
+| `SraVaani.to("cuda")` | **Works.** `{"type":"status","state":"ready","device":"cuda"}`; VRAM baseline 67 MiB → 1907 MiB while resident. |
+| Idle-TTL eviction frees VRAM | **Confirmed.** 120s after the last session, VRAM dropped 1907 MiB → 167 MiB and the app logged `SraVaani idle-evicted from GPU back to CPU`. |
+| llama-swap unloaded before SraVaani takes the GPU | **Confirmed.** Querying llama-swap mid/post-session showed every model (`kokoro`, `whisper-turbo`, etc.) `"status":"unloaded"`. |
+| CPU fallback when the GPU is full | **Confirmed.** Allocated ~3.6 GB in an independent process (431 MiB free, not enough for SraVaani's ~1.8 GB) and started a session: `{"state":"ready","device":"cpu"}`, and it produced a correct transcript anyway. |
+| Whisper-turbo (llama-swap) uses the GPU | **Confirmed — this corrects a wrong guess in the P4 report.** `nvidia-smi` during a `/v1/audio/speech`-adjacent whisper request spiked to 98-100% utilization and +266 MiB; P4 had speculated the ~2.3s warm latency "looked CPU-bound." It isn't — that latency is just this model+GPU's real speed for this clip length. |
+
+**`stop->final`, both engines, same reference clip, live on this GPU:**
+
+| engine | cold (first call after idle/startup) | warm (immediately after) |
+|---|---|---|
+| sravaani | 10.6 s | **431 ms** |
+| whisper | 10.9 s | *(not separately re-measured warm — see note)* |
+
+The ~10.6-10.9s "cold" numbers on *both* engines on the *first* call after deploy are a
+one-time cost (CUDA kernel/cuDNN warm-up for SraVaani; model-not-yet-loaded-on-llama-swap
+for Whisper) — confirmed by immediately re-running SraVaani, which dropped to 431ms, faster
+than this same model's CPU numbers on the dev laptop (620ms). Don't read the cold numbers as
+steady-state latency.
+
+### Public exposure: Tailscale Funnel wasn't available, used nginx + Cloudflare instead
+
+`tailscale funnel` failed with `Funnel is not enabled on your tailnet` (needs enabling via
+the Tailscale admin console, a one-time account-level setting Claude can't do). Per Yash's
+redirect, used the existing nginx + Cloudflare tunnel setup instead (already wildcard-routes
+`*.warlord0702.xyz` to nginx): joined the app container to the existing `public_net` Docker
+network and added an nginx `server_name procucev.warlord0702.xyz` block proxying to
+`procucev-stt-app:8000` with WebSocket upgrade headers and a 300s `proxy_read_timeout` (long
+enough for whisper's cold start plus a 120s recording). **Public URL:**
+**https://procucev.warlord0702.xyz** — verified live: `/api/health`, the dashboard HTML, and
+a full `wss://` `/ws/transcribe` session (SraVaani, real transcript) all work over the
+public domain, not just over Tailscale.
+
+**Not done — needs Yash:** the specific "phone on mobile data, outside the tailnet" manual
+test (record, see history, edit, delete, play). My own verification already goes over the
+real public internet (Cloudflare, not Tailscale) from this laptop, so it's a genuine
+external-network test, but not from a phone specifically — flagging the literal ask as
+not yet done by a human on a phone.
+
+### Docs
+
+- Architecture diagram + model-choice reasoning (CPU bench numbers, SraVaani card,
+  llama-swap engines): added near the top of this README, see
+  [Architecture](#architecture) / [Model choices](#model-choices-with-the-reasoning).
+- `DEPLOY.md`: the runbook, written from what was actually run (not a guess).
+- **Demo GIF: not made.** Recording a screen capture of the live app requires an actual
+  screen/browser session; this was deployed and verified via SSH/curl/WS scripts from a
+  terminal, not a GUI session Claude can screen-record. Flagging for Yash to record (e.g.
+  ScreenToGif) if wanted for the submission.
+- `.env`, `debug/`, `*.log`, and model weights are confirmed untracked (`.gitignore` /
+  `.dockerignore`), checked below under GitHub readiness.
+
 ## Stack
 
 FastAPI + SQLAlchemy 2 (async) + Alembic + Postgres 16, in Docker Compose. Plain HTML/JS
@@ -469,19 +619,21 @@ of audio is never dropped.
   [Mic capture bug investigation](#mic-capture-bug-investigation-p21), point 5. Confirmed
   model behavior under adversarial test input, not a pipeline bug; not re-verified with a
   final clean short-sentence retest (deferred, see that section's last paragraph).
-- `kokoro`'s speech params/voice id are deferred to P4 — not needed for P3 and not yet
-  verified.
+- Kokoro's `hf_alpha` (Hindi) voice degrades on embedded English words (confirmed in the CPU
+  bench and consistent with what P4 found live) — `af_heart` (English) is cleaner on those
+  words but is a different accent for the Hindi parts. Yash is picking the final
+  `TTS_VOICE` default after listening to both debug WAVs; not yet decided.
 - Whisper's UI feedback during a slow window is just the stale previous partial (or nothing,
   pre-first-decode) with no "processing" indicator — the client can't tell "still capturing"
   apart from "backend is slow right now." Noted live while testing; a `{"type":"status",
   "state":"processing"}` event (sent when a decode call starts, distinct from
-  `"ready"`/`"loading"`) would fix this but wasn't requested as part of P3 scope, so it
-  wasn't built — flag if wanted for P4/P5.
-- `.to("cuda")` on the TorchScript-wrapped SraVaani model is a code-read finding (see above), not
-  empirically verified — this laptop has no GPU. Watch this specifically when P5 deploys to the
-  real GPU server; GpuLease's OOM fallback exists as the safety net if it doesn't hold.
-- Multiple concurrent `/ws/transcribe` sessions are not explicitly load-tested; each gets its own
-  `StreamState` and all model calls still serialize through the one worker thread, so it should
-  be correct, just not fast, under concurrency — not a concern for this take-home's scope.
+  `"ready"`/`"loading"`) would fix this but wasn't requested, so it wasn't built.
+- **No auth** — per the brief. Mitigated for public exposure by P5's guardrails
+  (`MAX_CONCURRENT_SESSIONS=2`, `MAX_RECORDING_S=120` enforced, TTS 1000-char cap), but
+  anyone with the URL can use the app; there's no login or rate-limit-per-IP.
+- Multiple concurrent `/ws/transcribe` sessions are capped at 2 (P5) but not load-tested
+  beyond that; each session gets its own `StreamState` and all SraVaani calls still
+  serialize through the one worker thread, so correctness should hold, just not throughput,
+  under concurrency.
 - Out of scope per the brief/plan: IndicConformer, Mithi, text normalizer, benchmarks, true
-  streaming for whisper.
+  streaming for whisper, demo GIF (needs a human screen recording).
