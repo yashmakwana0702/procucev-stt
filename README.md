@@ -32,7 +32,14 @@ dashboard, built for the Procucev take-home (`A-20261124-45`). Full design doc:
   [P3.1: decoupling receive from decode](#p31-decoupling-receive-from-decode-one-root-cause-two-symptoms).
   Re-verified live, both engines: `stop->final` 620ms (sravaani) / 9.9s, down from 89s
   (whisper), both producing accurate text.
-- P4 (TTS), P5 (deploy) are not started yet.
+  **Carry-over fixed in P4:** on `stop`, the in-flight decode step is now *cancelled*
+  (httpx request actually aborted) instead of awaited to completion, since `finalize()`
+  re-decodes the segment anyway — see [P4](#p4-tts-via-llama-swap-kokoro) below.
+- **P4 (this phase): done.** TTS via llama-swap's `kokoro`: `POST /api/tts` proxy,
+  sentence-split Play/Stop in the UI, GpuLease integration. Also found and fixed a
+  pre-existing bug in `main.py`'s lifespan that was silently clobbering any test's
+  pre-set `app.state.settings` — see below.
+- P5 (deploy) is not started yet.
 
 ## Dev environment
 
@@ -259,6 +266,104 @@ of ~2.3 s for a 5 s clip on a GPU-backed llama-swap looks more like CPU inferenc
 flagging this for Yash to check `nvidia-smi` on the llama-swap host during a request; not an
 app-side fix.
 
+## P4: TTS via llama-swap kokoro
+
+### Carry-over fix: cancel the in-flight decode on stop, don't await it
+
+`_handle_stop` used to signal the decode task and *await* whatever step was already in
+flight before finalizing. Since `finalize()` re-decodes the whole segment regardless, that
+in-flight step's result was always superseded — there was no reason to pay for it. Now
+`_cancel_decode_task` calls `task.cancel()` and awaits the task (catching
+`CancelledError`), which both aborts the in-flight httpx request immediately (confirmed: no
+"Task exception was never retrieved" warnings, and `test_stop_cancels_in_flight_decode_instead_of_awaiting_it`
+asserts `stop->final` lands at ~one step, not two) and guarantees the task's exception is
+retrieved so asyncio never logs it as orphaned.
+
+**Found and fixed a real bug while testing this carry-over** (not what the test initially
+caught, but worse): `main.py`'s `lifespan` unconditionally did `app.state.settings =
+get_settings()` *before* checking whether a test had already set up fake engines. Any test
+that pre-set a custom `Settings(...)` (e.g. a shorter `window_interval_ms` to make a decode
+tick fast enough to test) had it silently overwritten the moment `with TestClient(app)`
+triggered startup — the test would then run against the *real* `.env` values with no
+error, no warning, just a wrong number. Fixed by only falling back to `get_settings()` when
+`app.state.settings` isn't already set, mirroring the existing `stt_engines` guard.
+
+### Verified live before coding (`GET`/`POST` against the real llama-swap)
+
+```
+GET  {LLAMA_SWAP_URL}/v1/audio/voices?model=kokoro
+  -> 200 {"voices": []}   -- genuinely empty, confirmed with several query param variants
+
+POST {LLAMA_SWAP_URL}/v1/audio/speech
+  {"model":"kokoro","input":"...","voice":"hf_alpha"}
+  -> 200, Content-Type: audio/wav, raw WAV bytes (no JSON wrapper)
+  -> also sets X-Audiocpp-Audio-Duration-Ms / X-Audiocpp-Rtf / X-Audiocpp-Wall-Ms
+```
+
+**The voices-listing endpoint is broken (or at least empty) on this build**, despite
+`POST /v1/audio/speech` happily synthesizing with any standard Kokoro voice id — tried all
+of `hf_alpha`, `hf_beta`, `hm_omega`, `hm_psi`, `af_heart`, `af_bella`, `af_sarah`,
+`am_adam`, `am_michael`, `bf_emma`, `bm_george` and every one returned 200. An unknown id
+(`not_a_real_voice_xyz`) gets a distinct `500 {"error":{"message":"unknown Kokoro voice id:
+..."}}` — so the *speech* endpoint itself is the real source of truth for validity, not the
+voices list. `KokoroClient.validate_voice` reflects this: it validates strictly against a
+non-empty cache (refreshing once on a miss), but silently passes through when the cache is
+empty (the observed reality) and lets the actual synthesis call be the arbiter, mapping its
+specific "unknown ... voice" error back to a 422 instead of a generic 502.
+
+**Didn't assume `hf_alpha`** — verified it live before picking it as `TTS_VOICE`'s default,
+same reasoning as `WHISPER_LANGUAGE=hi`: this app's primary audience is Hindi+English, and
+`hf_alpha` (Hindi) is a confirmed-working voice. `af_heart` (English) also confirmed working,
+used for the English-voice comparison.
+
+Cold call (model not yet loaded, after `POST /api/models/unload`): 1.80 s. Warm: ~0.46-1.04 s
+for sentences of 1-20 words. Both far faster than whisper-turbo's cold/warm latency — TTS
+isn't the bottleneck here.
+
+Synthesized the reference sentence ("आपका order confirm हो गया है, और delivery कल evening
+तक हो जाएगी।") with both a Hindi voice (`hf_alpha`) and an English voice (`af_heart`), saved
+to `debug/reference_hf_alpha.wav` and `debug/reference_af_heart.wav` (gitignored) for Yash
+to listen to — in particular whether `af_heart` pronounces the embedded English words
+("order", "confirm", "delivery", "evening") more naturally than `hf_alpha` does, which is
+the actual tradeoff between the two, not just an accent difference. **Manual check:**
+clicked Play in the dashboard UI — worked, playback timing felt fine. Listened to a
+real-mic-saved transcription's Play output and confirmed the audio matched the written
+text, though that particular row wasn't a clean known-reference sentence, so it wasn't a
+precise word-for-word accuracy check — not re-tested against the exact reference sentence
+specifically.
+
+### Backend: `POST /api/tts`
+
+`{text, voice?}` → proxies to llama-swap, returns the raw audio bytes with the upstream
+`Content-Type` (`audio/wav`). Validates `text` is 1-1000 chars (via Pydantic `Field`,
+auto-422s). Validates `voice` per the best-effort scheme above. Calls
+`GpuLease.ensure_off_gpu()` before synthesizing (same pattern as `WhisperSession._decode` —
+make sure SraVaani isn't sitting on the 4 GB card before a llama-swap call). On upstream
+failure (connection error, timeout, non-voice 500, etc.) returns `502` with a short generic
+message — the llama-swap URL and any raw upstream error text are never sent to the client.
+
+### UI: Play/Stop per row (and while editing)
+
+There's no separate "detail" page in this app — editing happens inline in the history row
+(contenteditable cells). Play/Stop lives in that same row's action buttons, reads the
+**live** text cell content (so it reflects in-progress edits too, satisfying "and in the
+detail edit view" without a separate view), and toggles to "Stop" while playing.
+`SentencePlayer` (`app.js`) splits on `. ? ! ।` and newlines, fetches sentence 0, starts
+playing as soon as its audio arrives, and prefetches sentence *n+1* the moment sentence *n*
+starts playing — no gap waiting on the network between sentences for anything after the
+first. `Stop` aborts in-flight fetches (`AbortController`) and halts playback immediately.
+
+### Tests (MockTransport + fakes, GPU-free)
+
+`tests/test_tts.py` — `KokoroClient` unit tests (voices caching, best-effort validation with
+both empty and non-empty caches, synthesize happy path, unknown-voice-error mapping,
+other-upstream-error mapping) + `POST /api/tts` endpoint tests via a fake `KokoroClient`
+installed into `app.state` (happy path + content-type, default voice used when none given,
+text-too-long → 422, empty text → 422, unknown voice → 422, upstream failure → 502,
+`ensure_off_gpu` called before synthesize). Endpoint tests pre-set a placeholder
+`app.state.stt_engines` too, so `TestClient`'s lifespan startup doesn't try to load the real
+SraVaani model just because a TTS test doesn't care about STT.
+
 ## Stack
 
 FastAPI + SQLAlchemy 2 (async) + Alembic + Postgres 16, in Docker Compose. Plain HTML/JS
@@ -308,7 +413,13 @@ pytest
   `test_slow_decode_does_not_stall_receive_or_pile_up_or_trip_rate_guard` — the P3.1
   regression test: a fake whose `feed()` sleeps 2s while 60 frames arrive over 6s of real
   time; asserts decode count stays low (not ~60), `stop->final` stays low (not ~89s), and
-  the rate guard never fires.
+  the rate guard never fires. Also includes `test_stop_cancels_in_flight_decode_instead_of_awaiting_it`
+  (P4 carry-over): a 2s step still in flight at `stop` asserts `stop->final` lands at ~one
+  step (~2s), not two (~4s).
+- `test_tts.py` — `KokoroClient` unit tests via `httpx.MockTransport` + `POST /api/tts`
+  endpoint tests via a fake `KokoroClient` in `app.state` (happy path, default voice,
+  text-too-long/empty-text/unknown-voice → 422, upstream failure → 502, `ensure_off_gpu`
+  called before synthesize).
 - `test_whisper_engine.py` — `WhisperSession`/`WhisperEngine` in isolation via
   `httpx.MockTransport`: cumulative previews vs. commits, silent-window skip, 25s segment
   boundary, llama-swap 500 → `LlamaSwapError`/no crash, `GpuLease.ensure_off_gpu()` called
@@ -331,6 +442,8 @@ pytest
 - `PATCH /api/transcriptions/{id}` `{title?, text?}`
 - `DELETE /api/transcriptions/{id}` — 204
 - `GET  /api/health` — `{db, llama_swap}` reachability
+- `POST /api/tts` `{text, voice?}` → `audio/wav` bytes (1-1000 chars; 422 on bad input/voice,
+  502 on upstream failure)
 - `WS   /ws/transcribe` — live transcription (see below)
 
 ### WS /ws/transcribe contract

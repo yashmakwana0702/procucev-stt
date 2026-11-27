@@ -95,3 +95,8 @@ button {
   font-style: italic;
   color: #555;
 }
+
+.row-actions button[data-action="play"].playing {
+  background: #2b6cb0;
+  color: white;
+}

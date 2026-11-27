@@ -92,6 +92,12 @@ class SlowAsyncFakeSTTSession:
         return self.committed_text
 
     async def finalize(self) -> str:
+        # Mirrors the real WhisperSession: finalize() does its own decode call (committing
+        # whatever's left in the open segment), so it costs ~one step too.
+        await asyncio.sleep(self._step_sleep_s)
+        self.decode_count += 1
+        self.has_decoded = True
+        self.committed_text = f"decoded-{self.decode_count}"
         return self.committed_text
 
 

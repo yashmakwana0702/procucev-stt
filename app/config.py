@@ -37,7 +37,12 @@ class Settings(BaseSettings):
     max_recording_s: int = 120
 
     tts_model: str = "kokoro"
-    tts_voice: str = ""
+    # Verified live against llama-swap: GET /v1/audio/voices?model=kokoro returns an empty
+    # list on this build, but POST /v1/audio/speech happily synthesizes with any standard
+    # Kokoro voice id. hf_alpha (Hindi) confirmed working on the reference sentence; default
+    # to it since Hindi+English is this app's primary use case (same reasoning as
+    # WHISPER_LANGUAGE=hi above).
+    tts_voice: str = "hf_alpha"
 
     # Debugging aid only: when true, each /ws/transcribe session's received audio is saved
     # as a WAV under debug/ (gitignored) for comparing what the server actually received

@@ -23,6 +23,10 @@ session by construction -- no explicit in-flight flag needed anywhere.
 
 Frames that arrive before the engine/session is ready are buffered and fed once ready, so
 the first second of audio is never lost.
+
+P4 carry-over: on `stop`, the in-flight decode step (if any) is *cancelled*, not awaited to
+completion -- `finalize()` re-decodes the whole segment regardless, so an in-flight partial's
+result is superseded either way. See `_cancel_decode_task`.
 """
 
 import asyncio
@@ -87,7 +91,6 @@ class TranscribeConnection:
 
         self._pending_audio: list[np.ndarray] = []
         self._decode_task: asyncio.Task | None = None
-        self._stop_event = asyncio.Event()
         self._tick_s = SRAVAANI_TICK_S
 
     async def run(self) -> None:
@@ -108,9 +111,7 @@ class TranscribeConnection:
         except WebSocketDisconnect:
             return
         finally:
-            self._stop_event.set()
-            if self._decode_task is not None and not self._decode_task.done():
-                self._decode_task.cancel()
+            await self._cancel_decode_task()
             self._release_gpu_lease()
 
     async def _handle_text(self, raw: str) -> bool:
@@ -199,20 +200,37 @@ class TranscribeConnection:
         return np.concatenate(chunks)
 
     async def _decode_loop(self) -> None:
-        """One decode step per tick, never more than one in flight (sequential by construction)."""
+        """One decode step per tick, never more than one in flight (sequential by construction).
+
+        Ended by cancellation (see _cancel_decode_task), not a flag: on stop, whatever step
+        is in flight gets cancelled outright rather than awaited to completion, since
+        finalize() re-decodes the whole segment anyway -- the in-flight partial's result is
+        superseded either way, so there's no reason to wait for it.
+        """
         while True:
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self._tick_s)
-            except asyncio.TimeoutError:
-                pass
-            if self._stop_event.is_set():
-                return
+            await asyncio.sleep(self._tick_s)
             audio = self._take_pending_audio()
             if audio.size == 0:
                 continue
             await self._run_step(audio)
             if self._terminated:
                 return
+
+    async def _cancel_decode_task(self) -> None:
+        """Cancel the decode task and await it, so its in-flight step's httpx request is
+        actually aborted (not left to finish in the background) and asyncio never logs a
+        "Task exception was never retrieved" warning for it.
+        """
+        if self._decode_task is None:
+            return
+        task, self._decode_task = self._decode_task, None
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup of a cancelled task
+            logger.warning("decode task raised during cancellation cleanup: %r", exc)
 
     async def _run_step(self, audio: np.ndarray) -> None:
         try:
@@ -266,15 +284,10 @@ class TranscribeConnection:
         self._terminated = True
         self._release_gpu_lease()
         if not from_decode_loop:
-            # Called from the receive loop: stop the decode task ourselves. (Called FROM the
-            # decode loop, it's already about to return on its own -- awaiting it here would
-            # deadlock on our own task.)
-            self._stop_event.set()
-            if self._decode_task is not None:
-                try:
-                    await self._decode_task
-                except Exception:  # noqa: BLE001 - best-effort cleanup
-                    pass
+            # Called from the receive loop: cancel the decode task ourselves. (Called FROM
+            # the decode loop, it's already about to return on its own -- awaiting/cancelling
+            # our own currently-running task here would deadlock.)
+            await self._cancel_decode_task()
         try:
             await self._ws.close()
         except Exception:  # noqa: BLE001 - may already be closing/closed
@@ -285,11 +298,11 @@ class TranscribeConnection:
             await self._send_error("stop received before start")
             return
 
-        # Signal the decode task and await whatever step is currently in flight -- target
-        # stop->final is ~one more decode, not a backlog of queued ticks.
-        self._stop_event.set()
-        if self._decode_task is not None:
-            await self._decode_task
+        # Cancel whatever decode step is in flight rather than awaiting it to completion --
+        # finalize() below re-decodes the whole segment anyway, so an in-flight partial's
+        # result is superseded either way. Target stop->final is ~one decode (finalize's),
+        # not "wait for the in-flight step, then also decode again."
+        await self._cancel_decode_task()
         if self._terminated:
             return  # the decode loop's last step already failed + closed everything
 

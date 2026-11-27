@@ -12,11 +12,12 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
 from app.lifecycle import dispose_engine
-from app.routers import health, transcribe_ws, transcriptions
+from app.routers import health, transcribe_ws, transcriptions, tts
 from app.stt.gpu_lease import GpuLease
 from app.stt.sravaani_engine import SraVaaniEngine, load_model
 from app.stt.whisper_engine import WhisperEngine
 from app.stt.worker import run_on_worker
+from app.tts.kokoro_client import KokoroClient
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -41,11 +42,13 @@ async def _idle_eviction_loop(app: FastAPI) -> None:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Eagerly load SraVaani onto CPU RAM at startup (warm start), release on shutdown.
 
-    Tests pre-populate `app.state.stt_engines` with a FakeEngine and never run this
-    lifespan for real, but TestClient *can* invoke it as a context manager -- skip the
-    real (slow, network-dependent) model load if a test already set engines up.
+    Tests pre-populate `app.state.stt_engines` (and often `app.state.settings`, to control
+    things like `window_interval_ms`) with fakes and never run this lifespan for real, but
+    TestClient *can* invoke it as a context manager -- skip the real (slow,
+    network-dependent) model load if a test already set engines up, and don't clobber a
+    test's own pre-set settings object with the real get_settings() one.
     """
-    settings = get_settings()
+    settings = getattr(app.state, "settings", None) or get_settings()
     app.state.settings = settings
     # 30s: whisper-turbo transcription calls observed up to ~15s cold-start on the live
     # llama-swap server (see README's "llama-swap whisper-turbo" section), far past a
@@ -74,6 +77,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.gpu_lease = gpu_lease
         eviction_task = asyncio.create_task(_idle_eviction_loop(app))
 
+    if not getattr(app.state, "kokoro_client", None):
+        app.state.kokoro_client = KokoroClient(
+            http_client=app.state.llama_swap_client,
+            llama_swap_url=settings.llama_swap_url,
+            model=settings.tts_model,
+        )
+
     try:
         yield
     finally:
@@ -88,5 +98,6 @@ app = FastAPI(title="Procucev STT", lifespan=lifespan)
 app.include_router(health.router)
 app.include_router(transcriptions.router)
 app.include_router(transcribe_ws.router)
+app.include_router(tts.router)
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

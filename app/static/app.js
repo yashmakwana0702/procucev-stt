@@ -46,6 +46,7 @@ function renderRows(items) {
       <td>${escapeHtml(item.engine)}</td>
       <td>${new Date(item.created_at).toLocaleString()}</td>
       <td class="row-actions">
+        <button data-action="play">▶ Play</button>
         <button data-action="edit">Edit</button>
         <button data-action="save" hidden>Save</button>
         <button data-action="delete">Delete</button>
@@ -97,6 +98,11 @@ historyBody.addEventListener("click", async (event) => {
       return;
     }
     await fetchPage();
+  } else if (action === "play") {
+    // Reads the text cell's LIVE content, so Play reflects the current edit-mode text too
+    // (the "detail edit view") without needing a separate view.
+    const text = row.querySelector('[data-field="text"]').textContent.trim();
+    togglePlay(row, id, text);
   }
 });
 
@@ -255,3 +261,126 @@ micButton.addEventListener("click", async () => {
     liveSession = null;
   }
 });
+
+// --- TTS playback (Play/Stop per history row) ---
+
+/**
+ * Fetches and plays one sentence at a time via POST /api/tts, starting playback as soon
+ * as the first sentence's audio arrives. Prefetches the next sentence while the current
+ * one plays, so there's no gap waiting on the network between sentences. stop() aborts
+ * any in-flight fetches and halts playback immediately.
+ */
+class SentencePlayer {
+  constructor() {
+    this.audioEl = new Audio();
+    this.sentences = [];
+    this.fetches = new Map(); // index -> { promise, controller }
+    this.stopped = true;
+  }
+
+  static splitSentences(text) {
+    return text
+      .split(/(?<=[.?!।])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  _startFetch(index) {
+    if (this.fetches.has(index) || index >= this.sentences.length) return;
+    const controller = new AbortController();
+    const promise = fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: this.sentences[index] }),
+      signal: controller.signal,
+    })
+      .then((resp) => {
+        if (!resp.ok) throw new Error(`tts failed: ${resp.status}`);
+        return resp.blob();
+      })
+      .then((blob) => URL.createObjectURL(blob));
+    this.fetches.set(index, { promise, controller });
+  }
+
+  async play(text, onStateChange) {
+    this.stop();
+    this.stopped = false;
+    this.sentences = SentencePlayer.splitSentences(text);
+    if (this.sentences.length === 0) {
+      onStateChange("idle");
+      return;
+    }
+    this._startFetch(0);
+    await this._playFrom(0, onStateChange);
+  }
+
+  async _playFrom(index, onStateChange) {
+    if (this.stopped || index >= this.sentences.length) {
+      onStateChange("idle");
+      return;
+    }
+    onStateChange("loading");
+    let url;
+    try {
+      url = await this.fetches.get(index).promise;
+    } catch {
+      return this._playFrom(index + 1, onStateChange); // skip a sentence that failed to fetch
+    }
+    if (this.stopped) return;
+
+    this._startFetch(index + 1); // prefetch the next sentence while this one plays
+
+    onStateChange("playing");
+    this.audioEl.src = url;
+    await new Promise((resolve) => {
+      this.audioEl.onended = resolve;
+      this.audioEl.onerror = resolve;
+      this.audioEl.play().catch(resolve);
+    });
+    await this._playFrom(index + 1, onStateChange);
+  }
+
+  stop() {
+    this.stopped = true;
+    this.audioEl.pause();
+    this.audioEl.removeAttribute("src");
+    for (const { controller } of this.fetches.values()) controller.abort();
+    this.fetches.clear();
+  }
+}
+
+const ttsPlayer = new SentencePlayer();
+let playingRowId = null;
+
+function setPlayButtonState(row, uiState) {
+  const btn = row?.querySelector('[data-action="play"]');
+  if (!btn) return;
+  if (uiState === "playing") {
+    btn.textContent = "⏹ Stop";
+    btn.classList.add("playing");
+  } else if (uiState === "loading") {
+    btn.textContent = "… loading";
+    btn.classList.add("playing");
+  } else {
+    btn.textContent = "▶ Play";
+    btn.classList.remove("playing");
+  }
+}
+
+function togglePlay(row, id, text) {
+  if (playingRowId === id) {
+    ttsPlayer.stop();
+    setPlayButtonState(row, "idle");
+    playingRowId = null;
+    return;
+  }
+  if (playingRowId) {
+    setPlayButtonState(historyBody.querySelector(`tr[data-id="${playingRowId}"]`), "idle");
+  }
+  playingRowId = id;
+  ttsPlayer.play(text, (uiState) => {
+    if (playingRowId !== id) return; // superseded by a different row's Play
+    if (uiState === "idle") playingRowId = null;
+    setPlayButtonState(row, uiState);
+  });
+}
