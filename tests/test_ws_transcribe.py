@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.main import app
 from app.models import Transcription
-from tests.fakes import AsyncFakeSTTEngine, FakeSTTEngine, SlowAsyncFakeSTTEngine
+from tests.fakes import AsyncFakeSTTEngine, FakeSTTEngine, SilentFakeSTTEngine, SlowAsyncFakeSTTEngine
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -332,3 +332,34 @@ async def test_max_recording_duration_auto_finalizes_without_client_stop():
         assert msg["type"] == "final"  # auto-finalized, not a client-sent stop
 
     del app.state.ws_clock
+
+
+async def test_empty_transcript_is_not_persisted():
+    """P5.1: a session that captured no speech (silence, or stopped immediately) must not
+    leave an empty row in the history.
+    """
+    app.state.settings = Settings(stt_default_engine="sravaani")
+    app.state.stt_engines = {"sravaani": SilentFakeSTTEngine()}
+    app.state.gpu_lease = None
+    app.state.active_sessions = 0
+
+    with TestClient(app) as test_client, test_client.websocket_connect("/ws/transcribe") as ws:
+        ws.send_json({"type": "start", "engine": "sravaani"})
+        assert ws.receive_json()["state"] == "loading"
+        assert ws.receive_json()["state"] == "ready"
+
+        ws.send_bytes(SILENT_FRAME)
+        time.sleep(SRAVAANI_TICK_S * 1.5)
+
+        ws.send_json({"type": "stop"})
+        final = ws.receive_json()
+
+    assert final == {"type": "final", "text": "", "revision": final["revision"], "transcription_id": None}
+
+    from sqlalchemy import select
+
+    from app.db import _session_factory
+
+    async with _session_factory() as session:
+        rows = (await session.execute(select(Transcription))).scalars().all()
+    assert rows == []  # nothing got persisted

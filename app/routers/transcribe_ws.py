@@ -368,6 +368,16 @@ class TranscribeConnection:
         self._release_gpu_lease()
 
     async def _save_and_send_final(self, text: str) -> None:
+        """Save the final transcript, unless there's nothing to save (P5.1: a session that
+        captured no speech -- e.g. silence, or stopped immediately -- shouldn't leave an
+        empty row in the history)."""
+        self._revision += 1
+        if not (text or "").strip():
+            await self._ws.send_json(
+                {"type": "final", "text": "", "revision": self._revision, "transcription_id": None}
+            )
+            return
+
         duration_ms = (
             int((self._clock() - self._started_at) * 1000) if self._started_at else None
         )
@@ -375,14 +385,13 @@ class TranscribeConnection:
             row = await transcription_service.create_from_engine(
                 db,
                 title=self._title or "Untitled",
-                text=text or "",
+                text=text,
                 engine=self._engine_name or "sravaani",
                 duration_ms=duration_ms,
             )
             transcription_id = row.id
             break
 
-        self._revision += 1
         await self._ws.send_json(
             {
                 "type": "final",

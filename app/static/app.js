@@ -200,10 +200,16 @@ async function startLive() {
       const elapsedMs = liveSession.stopSentAt
         ? Math.round(performance.now() - liveSession.stopSentAt)
         : null;
-      liveStatus.textContent = elapsedMs !== null ? `saved (stop->final: ${elapsedMs} ms)` : "saved";
+      const elapsedSuffix = elapsedMs !== null ? ` (stop->final: ${elapsedMs} ms)` : "";
+      // P5.1: no transcription_id means nothing was saved (no speech detected).
+      liveStatus.textContent = msg.transcription_id
+        ? `saved${elapsedSuffix}`
+        : `No speech detected${elapsedSuffix}`;
       liveSession = null;
-      state.offset = 0;
-      fetchPage();
+      if (msg.transcription_id) {
+        state.offset = 0;
+        fetchPage();
+      }
     } else if (msg.type === "error") {
       liveStatus.textContent = `error: ${msg.message}`;
     }

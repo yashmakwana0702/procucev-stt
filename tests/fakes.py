@@ -40,6 +40,30 @@ class FakeSTTEngine:
         return self.last_session
 
 
+class SilentFakeSTTSession:
+    """Simulates an engine that heard no speech: feed() never returns a partial,
+    finalize() returns empty text (P5.1: empty transcripts must not be persisted)."""
+
+    def __init__(self) -> None:
+        self.fed_count = 0
+
+    def feed(self, pcm_f32_16k) -> str | None:
+        self.fed_count += 1
+        return None
+
+    def finalize(self) -> str:
+        return ""
+
+
+class SilentFakeSTTEngine:
+    """Fake STTEngine whose sessions never produce any text."""
+
+    name = "sravaani"
+
+    def open_session(self) -> SilentFakeSTTSession:
+        return SilentFakeSTTSession()
+
+
 class AsyncFakeSTTSession:
     """Like FakeSTTSession, but async -- stands in for a whisper-shaped session (the WS
     handler awaits non-sravaani sessions directly instead of dispatching to the worker

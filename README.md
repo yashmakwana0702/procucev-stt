@@ -471,16 +471,24 @@ app's own logs, pushing the reference clip through `/ws/transcribe`:
 
 **`stop->final`, both engines, same reference clip, live on this GPU:**
 
-| engine | cold (first call after idle/startup) | warm (immediately after) |
-|---|---|---|
-| sravaani | 10.6 s | **431 ms** |
-| whisper | 10.9 s | *(not separately re-measured warm — see note)* |
+| engine | cold (first call after container start) | first call after an idle-TTL offload (same process) | warm |
+|---|---|---|---|
+| sravaani | 10.6 s | **460 ms** | 431 ms |
+| whisper | 10.9 s | *(not re-measured — see note)* | *(not separately re-measured — see note)* |
 
-The ~10.6-10.9s "cold" numbers on *both* engines on the *first* call after deploy are a
-one-time cost (CUDA kernel/cuDNN warm-up for SraVaani; model-not-yet-loaded-on-llama-swap
-for Whisper) — confirmed by immediately re-running SraVaani, which dropped to 431ms, faster
-than this same model's CPU numbers on the dev laptop (620ms). Don't read the cold numbers as
-steady-state latency.
+The ~10.6-10.9s "cold" numbers on *both* engines on the *first-ever* call after a fresh
+container start are a one-time cost (CUDA kernel/cuDNN algorithm-selection cache warming
+for SraVaani; model-not-yet-loaded-on-llama-swap for Whisper). **P5.1 verified this is
+genuinely one-time per process, not per idle-eviction cycle**: triggered a real idle-TTL
+offload (waited past `GPU_IDLE_TTL_S`, confirmed via the `idle-evicted` log line and
+`nvidia-smi`), then ran a fresh session in that same (2-hour-old, never-restarted)
+container — 460ms, statistically the same as the already-warm 431ms, not the ~10s cold
+cost. Reasoning: PyTorch/cuDNN's algorithm cache lives in the CUDA context for the
+process's lifetime; moving a model CPU→GPU→CPU→GPU again within one process doesn't
+re-trigger kernel selection, only a full container restart does. **Conclusion: no
+startup warm-up was added** — there's nothing to warm that isn't already warm after the
+first request of a container's life, and 460ms vs 431ms isn't a material difference worth
+building for.
 
 ### Public exposure: Tailscale Funnel wasn't available, used nginx + Cloudflare instead
 
@@ -615,6 +623,18 @@ of audio is never dropped.
 
 ## Known limits / deviations so far
 
+- **SraVaani and Whisper disagree on script for embedded English words** — observed live on
+  the real GPU server, same reference clip, both engines:
+  - SraVaani: `आपका ऑर्डर कन्फर्म हो गया है और डिलीवरी कल इवनिंग तक हो जाए` — writes
+    "order", "confirm", "delivery", "evening" in **Devanagari transliteration**
+    ("ऑर्डर", "कन्फर्म", "डिलीवरी", "इवनिंग").
+  - Whisper: `आपका order confirm हो गया है और delivery कल evening तक हो जाएगी.` — keeps
+    those same words in **Latin script**.
+
+  Neither is "wrong" — it's a genuine tokenizer/training difference between the two
+  models, not a bug in either engine integration. Worth knowing if a reviewer expects
+  one consistent script across engines; `STT_DEFAULT_ENGINE=sravaani` is what ships by
+  default (kept per Yash's call), so Devanagari-for-English-words is the default behavior.
 - Script-mixing on long, topic-jumping, multi-language free-form speech — see
   [Mic capture bug investigation](#mic-capture-bug-investigation-p21), point 5. Confirmed
   model behavior under adversarial test input, not a pipeline bug; not re-verified with a
