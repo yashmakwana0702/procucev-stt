@@ -656,3 +656,7 @@ of audio is never dropped.
   under concurrency.
 - Out of scope per the brief/plan: IndicConformer, Mithi, text normalizer, benchmarks, true
   streaming for whisper, demo GIF (needs a human screen recording).
+
+## License
+
+[MIT](LICENSE).
