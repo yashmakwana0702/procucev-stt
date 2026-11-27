@@ -14,8 +14,8 @@ there). Not a guess; every command below was executed and its result checked.
   `*.warlord0702.xyz` → nginx via `docker/core/nginx/conf.d/`), if you want a public URL
   without Tailscale Funnel enabled.
 - **Check for port conflicts before picking ports.** `ss -tlnp` / `ss -ulnp` to list
-  everything already bound. On this host two unrelated services both had a claim on
-  8080 (llama-swap and qBittorrent) — see "Networking wrinkle" below for what that broke.
+  everything already bound. On this host, another unrelated service already had a claim
+  on 8080 alongside llama-swap — see "Networking wrinkle" below for what that broke.
 
 ## 1. Transfer the repo (no GitHub push yet)
 
@@ -120,11 +120,11 @@ volumes:
 
 **Networking wrinkle actually hit:** the first attempt used `network_mode: host` on
 `app` (seemed simplest for reaching both the GPU and 127.0.0.1-bound host services).
-It silently broke llama-swap connectivity, because this host has **two different
-services both bound to host port 8080** — llama-swap and an unrelated qBittorrent
-instance. `curl 127.0.0.1:8080/v1/models` was actually hitting qBittorrent's web UI,
-returning a confusing `"Unacceptable file type, only regular file is allowed."` 500
-that looked like an app bug. Fixed by dropping host networking and joining the app to
+It silently broke llama-swap connectivity, because this host has **another, unrelated
+service also bound to host port 8080**. `curl 127.0.0.1:8080/v1/models` was actually
+hitting that other service, returning a confusing `"Unacceptable file type, only
+regular file is allowed."` 500 that looked like an app bug. Fixed by dropping host
+networking and joining the app to
 llama-swap's **actual Docker network** (find it with
 `docker inspect llama-swap --format '{{json .NetworkSettings.Networks}}'`), reaching it
 by container name instead of a contested host port. If your llama-swap is reachable on

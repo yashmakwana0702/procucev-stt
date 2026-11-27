@@ -446,15 +446,14 @@ into the image — confirmed via `.dockerignore` excluding `.env*`).
 
 **Real networking wrinkle found and fixed:** the first deploy used `network_mode: host`
 for the app (simplest-looking way to reach both the GPU and `127.0.0.1`-bound host
-services). It silently broke llama-swap connectivity: this host has **two different
-services both claiming host port 8080** (llama-swap and an unrelated qBittorrent
-instance) — whichever bound first wins, and `curl 127.0.0.1:8080/v1/models` was actually
-hitting qBittorrent's web UI, not llama-swap, producing a bizarre
-`"Unacceptable file type, only regular file is allowed."` 500 that looked like an app bug
-at first. Fixed by dropping host networking entirely and joining the app container to
-llama-swap's actual Docker network (`private_ai_net`), reaching it by container name
-(`http://llama-swap:8080`) instead of a contested host port — also just more idiomatic
-Docker than host networking was.
+services). It silently broke llama-swap connectivity: this host has **another, unrelated
+service also bound to host port 8080** — whichever process bound first wins, and
+`curl 127.0.0.1:8080/v1/models` was actually hitting that other service, not llama-swap,
+producing a bizarre `"Unacceptable file type, only regular file is allowed."` 500 that
+looked like an app bug at first. Fixed by dropping host networking entirely and joining
+the app container to llama-swap's actual Docker network (`private_ai_net`), reaching it
+by container name (`http://llama-swap:8080`) instead of a contested host port — also just
+more idiomatic Docker than host networking was.
 
 ### GPU verification (what P2 couldn't test on a laptop)
 
