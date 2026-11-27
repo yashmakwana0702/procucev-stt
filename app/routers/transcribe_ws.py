@@ -92,6 +92,7 @@ class TranscribeConnection:
         self._pending_audio: list[np.ndarray] = []
         self._decode_task: asyncio.Task | None = None
         self._tick_s = SRAVAANI_TICK_S
+        self._slot_acquired = False
 
     async def run(self) -> None:
         await self._ws.accept()
@@ -113,6 +114,11 @@ class TranscribeConnection:
         finally:
             await self._cancel_decode_task()
             self._release_gpu_lease()
+            if self._slot_acquired:
+                self._app_state.active_sessions = max(
+                    0, getattr(self._app_state, "active_sessions", 1) - 1
+                )
+                self._slot_acquired = False
 
     async def _handle_text(self, raw: str) -> bool:
         """Handle one text control message. Returns True if the session is now done."""
@@ -138,6 +144,16 @@ class TranscribeConnection:
         if engine_name not in engines:
             await self._send_error(f"unknown engine: {engine_name}")
             return
+
+        # Public-exposure guardrail (P5): no auth, so cap simultaneous sessions so one
+        # browser tab can't monopolize the 4 GB GPU / single STT worker thread.
+        max_sessions = self._app_state.settings.max_concurrent_sessions
+        active = getattr(self._app_state, "active_sessions", 0)
+        if active >= max_sessions:
+            await self._send_error("server busy, try again")
+            return
+        self._app_state.active_sessions = active + 1
+        self._slot_acquired = True
 
         client_sample_rate = data.get("sampleRate")
         if client_sample_rate is not None:
@@ -183,7 +199,29 @@ class TranscribeConnection:
             self._buffered_frames.append(raw)
             return
         self._append_received_frame(raw)
-        await self._check_rate_guard()
+        # Read the clock exactly once per frame and share it: app.state.ws_clock in tests
+        # is a step counter that advances on every call, not a fixed "now" -- calling it
+        # twice per frame would silently double wall-clock's advance rate relative to
+        # audio_seconds_received and corrupt both checks below.
+        now = self._clock()
+        if await self._check_rate_guard(now):
+            return
+        await self._check_max_duration(now)
+
+    async def _check_max_duration(self, now: float) -> bool:
+        """Public-exposure guardrail (P5): auto-finalize a session past MAX_RECORDING_S
+        instead of letting a no-auth public link hold a slot open indefinitely.
+
+        Returns True if the cutoff fired (session has been wrapped up and terminated).
+        """
+        if self._started_at is None:
+            return False
+        max_s = self._app_state.settings.max_recording_s
+        if now - self._started_at < max_s:
+            return False
+        await self._handle_stop()
+        self._terminated = True
+        return True
 
     def _append_received_frame(self, raw: bytes) -> None:
         """Decode PCM and buffer it. Never awaits engine work -- see module docstring."""
@@ -250,7 +288,7 @@ class TranscribeConnection:
             self._revision += 1
             await self._ws.send_json({"type": "partial", "text": text, "revision": self._revision})
 
-    async def _check_rate_guard(self) -> bool:
+    async def _check_rate_guard(self, now: float) -> bool:
         """Catch a capture pipeline whose real audio rate doesn't match what it claims.
 
         Audio seconds are counted at receive time (see _append_received_frame), so this is
@@ -261,7 +299,7 @@ class TranscribeConnection:
         """
         if self._started_at is None:
             return False
-        wall_elapsed = self._clock() - self._started_at
+        wall_elapsed = now - self._started_at
         if wall_elapsed < RATE_GUARD_MIN_WALL_S:
             return False
         ratio = self._audio_seconds_received / wall_elapsed

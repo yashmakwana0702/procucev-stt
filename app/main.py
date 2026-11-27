@@ -50,6 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     settings = getattr(app.state, "settings", None) or get_settings()
     app.state.settings = settings
+    app.state.active_sessions = 0
     # 30s: whisper-turbo transcription calls observed up to ~15s cold-start on the live
     # llama-swap server (see README's "llama-swap whisper-turbo" section), far past a
     # typical short API timeout.

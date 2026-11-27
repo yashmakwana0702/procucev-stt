@@ -30,6 +30,7 @@ def _install_fake_engine(startup_delay_s: float = 0.0) -> FakeSTTEngine:
     engine = FakeSTTEngine(startup_delay_s=startup_delay_s)
     app.state.stt_engines = {"sravaani": engine}
     app.state.gpu_lease = None
+    app.state.active_sessions = 0  # app.state persists across tests; reset for isolation
     return engine
 
 
@@ -146,6 +147,7 @@ async def test_rate_guard_applies_to_whisper_too():
     app.state.settings = Settings(stt_default_engine="whisper")
     app.state.stt_engines = {"whisper": AsyncFakeSTTEngine()}
     app.state.gpu_lease = None
+    app.state.active_sessions = 0
     app.state.ws_clock = _TickingFakeClock(step_s=0.05)
 
     with TestClient(app) as test_client, test_client.websocket_connect("/ws/transcribe") as ws:
@@ -203,6 +205,7 @@ async def test_slow_decode_does_not_stall_receive_or_pile_up_or_trip_rate_guard(
     engine = SlowAsyncFakeSTTEngine(step_sleep_s=2.0)
     app.state.stt_engines = {"whisper": engine}
     app.state.gpu_lease = None
+    app.state.active_sessions = 0
 
     with TestClient(app) as test_client, test_client.websocket_connect("/ws/transcribe") as ws:
         ws.send_json({"type": "start", "engine": "whisper"})
@@ -246,6 +249,7 @@ async def test_stop_cancels_in_flight_decode_instead_of_awaiting_it():
     engine = SlowAsyncFakeSTTEngine(step_sleep_s=2.0)
     app.state.stt_engines = {"whisper": engine}
     app.state.gpu_lease = None
+    app.state.active_sessions = 0
 
     with TestClient(app) as test_client, test_client.websocket_connect("/ws/transcribe") as ws:
         ws.send_json({"type": "start", "engine": "whisper"})
@@ -268,3 +272,63 @@ async def test_stop_cancels_in_flight_decode_instead_of_awaiting_it():
     # ~one step (2s, finalize's own decode), not two (~4s: await the in-flight step, then
     # also finalize).
     assert 1.5 <= stop_to_final_s < 3.0
+
+
+async def test_third_concurrent_session_gets_server_busy_error():
+    """P5 public-exposure guardrail: no auth, so cap simultaneous sessions."""
+    engine = _install_fake_engine()
+    app.state.settings = Settings(stt_default_engine="sravaani", max_concurrent_sessions=2)
+
+    with TestClient(app) as test_client:
+        with (
+            test_client.websocket_connect("/ws/transcribe") as ws1,
+            test_client.websocket_connect("/ws/transcribe") as ws2,
+        ):
+            ws1.send_json({"type": "start", "engine": "sravaani"})
+            assert ws1.receive_json()["state"] == "loading"
+            assert ws1.receive_json()["state"] == "ready"
+
+            ws2.send_json({"type": "start", "engine": "sravaani"})
+            assert ws2.receive_json()["state"] == "loading"
+            assert ws2.receive_json()["state"] == "ready"
+
+            with test_client.websocket_connect("/ws/transcribe") as ws3:
+                ws3.send_json({"type": "start", "engine": "sravaani"})
+                msg = ws3.receive_json()
+                assert msg == {"type": "error", "message": "server busy, try again"}
+
+            ws1.send_json({"type": "stop"})
+            ws1.receive_json()
+            ws2.send_json({"type": "stop"})
+            ws2.receive_json()
+
+    assert app.state.active_sessions == 0  # released cleanly, no leak
+    assert engine.last_session.fed_count == 0  # never touched; rejected before opening
+
+
+async def test_max_recording_duration_auto_finalizes_without_client_stop():
+    """P5 public-exposure guardrail: MAX_RECORDING_S auto-wraps-up a session instead of
+    letting a no-auth public link hold a slot open indefinitely.
+    """
+    engine = _install_fake_engine()
+    app.state.settings = Settings(stt_default_engine="sravaani", max_recording_s=3)
+    # Audio and (fake) wall-clock advance in lockstep (step_s == frame duration), so the
+    # cutoff fires deterministically once >= 3s of session time has been simulated,
+    # without the test waiting 3 real seconds.
+    app.state.ws_clock = _TickingFakeClock(step_s=0.1)
+
+    with TestClient(app) as test_client, test_client.websocket_connect("/ws/transcribe") as ws:
+        ws.send_json({"type": "start", "engine": "sravaani"})
+        assert ws.receive_json()["state"] == "loading"
+        assert ws.receive_json()["state"] == "ready"
+
+        msg = None
+        for _ in range(50):  # 5s of (fake) session time at 0.1s/frame -- well past the 3s cap
+            ws.send_bytes(SILENT_FRAME)
+            msg = ws.receive_json()
+            if msg["type"] == "final":
+                break
+
+        assert msg["type"] == "final"  # auto-finalized, not a client-sent stop
+
+    del app.state.ws_clock

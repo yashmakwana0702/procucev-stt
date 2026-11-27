@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     gpu_idle_ttl_s: int = 120
     device: Literal["auto", "cuda", "cpu"] = "auto"
 
+    # P5 public-exposure guardrail: the app has no auth, so a hard cap on simultaneous live
+    # sessions keeps a public link from being able to monopolize the 4 GB GPU / one STT
+    # worker thread. A WS start beyond this gets {"type":"error","message":"server busy,
+    # try again"} instead of being accepted.
+    max_concurrent_sessions: int = 2
+
     whisper_model: str = "whisper-turbo"
     # Verified live against llama-swap: language="hi" warm latency 2.26s vs 4.27s with no
     # language hint (skips Whisper's own language-detection pass) on the same reference
